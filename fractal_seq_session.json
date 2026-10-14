@@ -1,0 +1,39 @@
+{
+    "file_prefix": "fractal_seq",
+    "num_images": 10,
+    "target_w": 1920,
+    "target_h": 1080,
+    "ssaa_factor": 4,
+    "max_iter": 500,
+    "cmap_name": "inferno",
+    "color_scheme_id": 0,
+    "palette_offset": 0.0,
+    "color_density": 1.0,
+    "color_contrast": 1.0,
+    "precision_mode": "1e-300 (Perturbation)",
+    "fractal_type": 0,
+    "julia_cx": "-0.67",
+    "julia_cy": "0.37",
+    "gen_n": 3,
+    "gen_kr": 0.25,
+    "gen_ki": 1.0,
+    "bbsa_tol": 0.0001,
+    "bbsa_order": 4,
+    "glitch_mode": "Off (Single-Ref)",
+    "dynamic_iter_mode": "Off",
+    "edge_threshold": 0.35,
+    "is_hdr": false,
+    "overlay_hud": false,
+    "waypoints": [
+        {
+            "center_x": "-0.65",
+            "center_y": "0.0",
+            "plot_width": "4.0"
+        },
+        {
+            "center_x": "-0.65",
+            "center_y": "0.0",
+            "plot_width": "4.0"
+        }
+    ]
+}
