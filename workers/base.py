@@ -13,6 +13,30 @@ from math_core.engine import compute_dynamic_max_iter, render_frame, clear_scrat
 from config import RenderParameters, draw_video_hud_overlay, ensure_decimal_precision
 
 
+_ACTIVE_WORKERS_LOCK = threading.Lock()
+_ACTIVE_WORKERS = 0
+
+
+def acquire_worker_slot():
+    global _ACTIVE_WORKERS
+    with _ACTIVE_WORKERS_LOCK:
+        _ACTIVE_WORKERS += 1
+
+
+def release_worker_slot():
+    global _ACTIVE_WORKERS
+    with _ACTIVE_WORKERS_LOCK:
+        _ACTIVE_WORKERS = max(0, _ACTIVE_WORKERS - 1)
+        should_clear = (_ACTIVE_WORKERS == 0)
+    if should_clear:
+        clear_scratch_buffer_pool()
+
+
+def has_active_workers():
+    with _ACTIVE_WORKERS_LOCK:
+        return _ACTIVE_WORKERS > 0
+
+
 def safe_queue_drain_and_terminate(q):
     """Safely drains remaining items from a queue and sends termination sentinel."""
     if q is None:
@@ -52,7 +76,6 @@ downsample_to_preview_128x72 = downsample_to_preview_256x144
 
 
 class BaseFractalWorker(QThread):
-    finished = pyqtSignal(str, float)
     export_finished = pyqtSignal(str, float)
     error = pyqtSignal(str)
     progress_updated = pyqtSignal(int, int, float, float)
@@ -287,7 +310,6 @@ class BaseVideoRenderWorker(BaseFractalWorker):
         self.crf = int(crf)
         self.palette_cycle_speed = float(palette_cycle_speed)
         self.overlay_hud = bool(overlay_hud)
-        clear_scratch_buffer_pool()
 
     def get_frame_state(self, frame_idx, total_frames):
         """Override in subclasses. Returns: (cx_dec, cy_dec, w_dec, extra_render_params_dict)"""
@@ -318,15 +340,22 @@ class BaseVideoRenderWorker(BaseFractalWorker):
                     except Exception:
                         pass
 
+        acquire_worker_slot()
+        pending_frames = deque()
         try:
-            if hasattr(self, 'start_w') and self.start_w is not None:
-                ensure_decimal_precision(self.start_w)
-            elif hasattr(self, 'waypoints') and self.waypoints:
-                ensure_decimal_precision(self.waypoints[0][2])
-            elif hasattr(self, 'end_w') and self.end_w is not None:
-                ensure_decimal_precision(self.end_w)
-            elif hasattr(self, 'w'):
-                ensure_decimal_precision(self.w)
+            w_candidates = []
+            if getattr(self, 'waypoints', None):
+                w_candidates.extend(wp[2] for wp in self.waypoints if wp[2] is not None)
+            if getattr(self, 'start_w', None) is not None:
+                w_candidates.append(self.start_w)
+            if getattr(self, 'end_w', None) is not None:
+                w_candidates.append(self.end_w)
+            if getattr(self, 'w', None) is not None:
+                w_candidates.append(self.w)
+            if w_candidates:
+                ensure_decimal_precision(min(w_candidates), extra_digits=100)
+            if self.target_w % 2 != 0 or self.target_h % 2 != 0:
+                raise ValueError(f"Video dimensions ({self.target_w}x{self.target_h}) must be even for 4:2:0 video encoding.")
             if self.compute_device == "GPU" and HAS_CUDA:
                 cuda.select_device(0)
             t0 = time.perf_counter()
@@ -350,8 +379,8 @@ class BaseVideoRenderWorker(BaseFractalWorker):
                         output_params += ['-rc:v', 'vbr', '-cq:v', crf_str, '-b:v', '0']
                     writer_gen = imageio_ffmpeg.write_frames(
                         self.output_path, size=(self.target_w, self.target_h), fps=self.fps, codec='av1_nvenc',
-                        bitrate=bitrate_arg, pix_fmt_in='rgb48le', pix_fmt_out='p010le',
-                        macro_block_size=1, output_params=output_params
+                        bitrate=bitrate_arg, quality=None, pix_fmt_in='rgb48le', pix_fmt_out='p010le',
+                        macro_block_size=1, output_params=output_params, ffmpeg_timeout=5
                     )
                 elif 'av1' in enc_name:
                     output_params = [
@@ -361,19 +390,20 @@ class BaseVideoRenderWorker(BaseFractalWorker):
                         output_params += ['-crf', crf_str, '-b:v', '0']
                     writer_gen = imageio_ffmpeg.write_frames(
                         self.output_path, size=(self.target_w, self.target_h), fps=self.fps, codec='libaom-av1',
-                        bitrate=bitrate_arg, pix_fmt_in='rgb48le', pix_fmt_out='yuv420p10le',
-                        macro_block_size=1, output_params=output_params
+                        bitrate=bitrate_arg, quality=None, pix_fmt_in='rgb48le', pix_fmt_out='yuv420p10le',
+                        macro_block_size=1, output_params=output_params, ffmpeg_timeout=5
                     )
                 elif 'vp9' in enc_name:
+                    vp9_deadline = 'good' if is_crf_mode else 'realtime'
                     output_params = [
                         '-bsf:v', 'vp9_metadata=color_space=5:color_range=0'
-                    ] + hdr_color_args + ['-profile:v', '2', '-deadline', 'realtime', '-cpu-used', '6']
+                    ] + hdr_color_args + ['-profile:v', '2', '-deadline', vp9_deadline, '-cpu-used', '6']
                     if is_crf_mode:
                         output_params += ['-crf', crf_str, '-b:v', '0']
                     writer_gen = imageio_ffmpeg.write_frames(
                         self.output_path, size=(self.target_w, self.target_h), fps=self.fps, codec='libvpx-vp9',
-                        bitrate=bitrate_arg, pix_fmt_in='rgb48le', pix_fmt_out='yuv420p10le',
-                        macro_block_size=1, output_params=output_params
+                        bitrate=bitrate_arg, quality=None, pix_fmt_in='rgb48le', pix_fmt_out='yuv420p10le',
+                        macro_block_size=1, output_params=output_params, ffmpeg_timeout=5
                     )
                 elif 'nvenc' in enc_name:
                     output_params = [
@@ -383,8 +413,8 @@ class BaseVideoRenderWorker(BaseFractalWorker):
                         output_params += ['-rc:v', 'vbr', '-cq:v', crf_str, '-b:v', '0']
                     writer_gen = imageio_ffmpeg.write_frames(
                         self.output_path, size=(self.target_w, self.target_h), fps=self.fps, codec='hevc_nvenc',
-                        bitrate=bitrate_arg, pix_fmt_in='rgb48le', pix_fmt_out='p010le',
-                        macro_block_size=1, output_params=output_params
+                        bitrate=bitrate_arg, quality=None, pix_fmt_in='rgb48le', pix_fmt_out='p010le',
+                        macro_block_size=1, output_params=output_params, ffmpeg_timeout=5
                     )
                 else:
                     output_params = hdr_color_args + [
@@ -395,8 +425,8 @@ class BaseVideoRenderWorker(BaseFractalWorker):
                         output_params += ['-crf', crf_str]
                     writer_gen = imageio_ffmpeg.write_frames(
                         self.output_path, size=(self.target_w, self.target_h), fps=self.fps, codec='libx265',
-                        bitrate=bitrate_arg, pix_fmt_in='rgb48le', pix_fmt_out='yuv420p10le',
-                        macro_block_size=1, output_params=output_params
+                        bitrate=bitrate_arg, quality=None, pix_fmt_in='rgb48le', pix_fmt_out='yuv420p10le',
+                        macro_block_size=1, output_params=output_params, ffmpeg_timeout=5
                     )
             else:
                 if 'av1' in enc_name and 'nvenc' in enc_name:
@@ -405,8 +435,8 @@ class BaseVideoRenderWorker(BaseFractalWorker):
                         output_params += ['-rc:v', 'vbr', '-cq:v', crf_str, '-b:v', '0']
                     writer_gen = imageio_ffmpeg.write_frames(
                         self.output_path, size=(self.target_w, self.target_h), fps=self.fps, codec='av1_nvenc',
-                        bitrate=bitrate_arg, pix_fmt_in='rgb24', pix_fmt_out='yuv420p',
-                        macro_block_size=1, output_params=output_params
+                        bitrate=bitrate_arg, quality=None, pix_fmt_in='rgb24', pix_fmt_out='yuv420p',
+                        macro_block_size=1, output_params=output_params, ffmpeg_timeout=5
                     )
                 elif 'av1' in enc_name:
                     output_params = ['-cpu-used', '6']
@@ -414,17 +444,18 @@ class BaseVideoRenderWorker(BaseFractalWorker):
                         output_params += ['-crf', crf_str, '-b:v', '0']
                     writer_gen = imageio_ffmpeg.write_frames(
                         self.output_path, size=(self.target_w, self.target_h), fps=self.fps, codec='libaom-av1',
-                        bitrate=bitrate_arg, pix_fmt_in='rgb24', pix_fmt_out='yuv420p',
-                        macro_block_size=1, output_params=output_params
+                        bitrate=bitrate_arg, quality=None, pix_fmt_in='rgb24', pix_fmt_out='yuv420p',
+                        macro_block_size=1, output_params=output_params, ffmpeg_timeout=5
                     )
                 elif 'vp9' in enc_name:
-                    output_params = ['-deadline', 'realtime', '-cpu-used', '6']
+                    vp9_deadline = 'good' if is_crf_mode else 'realtime'
+                    output_params = ['-deadline', vp9_deadline, '-cpu-used', '6']
                     if is_crf_mode:
                         output_params += ['-crf', crf_str, '-b:v', '0']
                     writer_gen = imageio_ffmpeg.write_frames(
                         self.output_path, size=(self.target_w, self.target_h), fps=self.fps, codec='libvpx-vp9',
-                        bitrate=bitrate_arg, pix_fmt_in='rgb24', pix_fmt_out='yuv420p',
-                        macro_block_size=1, output_params=output_params
+                        bitrate=bitrate_arg, quality=None, pix_fmt_in='rgb24', pix_fmt_out='yuv420p',
+                        macro_block_size=1, output_params=output_params, ffmpeg_timeout=5
                     )
                 elif 'nvenc' in enc_name:
                     output_params = ['-preset', 'p4', '-tune', 'hq']
@@ -432,8 +463,8 @@ class BaseVideoRenderWorker(BaseFractalWorker):
                         output_params += ['-rc:v', 'vbr', '-cq:v', crf_str, '-b:v', '0']
                     writer_gen = imageio_ffmpeg.write_frames(
                         self.output_path, size=(self.target_w, self.target_h), fps=self.fps, codec='h264_nvenc',
-                        bitrate=bitrate_arg, pix_fmt_in='rgb24', pix_fmt_out='yuv420p',
-                        macro_block_size=1, output_params=output_params
+                        bitrate=bitrate_arg, quality=None, pix_fmt_in='rgb24', pix_fmt_out='yuv420p',
+                        macro_block_size=1, output_params=output_params, ffmpeg_timeout=5
                     )
                 else:
                     output_params = ['-preset', 'fast']
@@ -441,8 +472,8 @@ class BaseVideoRenderWorker(BaseFractalWorker):
                         output_params += ['-crf', crf_str]
                     writer_gen = imageio_ffmpeg.write_frames(
                         self.output_path, size=(self.target_w, self.target_h), fps=self.fps, codec='libx264',
-                        bitrate=bitrate_arg, pix_fmt_in='rgb24', pix_fmt_out='yuv420p',
-                        macro_block_size=1, output_params=output_params
+                        bitrate=bitrate_arg, quality=None, pix_fmt_in='rgb24', pix_fmt_out='yuv420p',
+                        macro_block_size=1, output_params=output_params, ffmpeg_timeout=5
                     )
 
             writer_gen.send(None)
@@ -534,12 +565,12 @@ class BaseVideoRenderWorker(BaseFractalWorker):
                     gen_kr=params.get('gen_kr', self.gen_kr),
                     gen_ki=params.get('gen_ki', self.gen_ki),
                     d_rgb_buf=d_rgb_bufs[slot], h_rgb_buf=h_buf, stream=stream,
-                    stream_slot=(slot + 1),
                     is_hdr=self.is_hdr, compute_device=self.compute_device, cpu_threads=self.cpu_threads,
                     palette_offset=params.get('palette_offset', self.palette_offset),
                     color_density=params.get('color_density', self.color_density),
                     color_contrast=params.get('color_contrast', self.color_contrast),
-                    sync_stream=(not use_async)
+                    sync_stream=(not use_async),
+                    cancel_token=lambda: self.is_cancelled
                 )
                 render_frame(frame_params)
 
@@ -552,6 +583,14 @@ class BaseVideoRenderWorker(BaseFractalWorker):
             while pending_frames and not self.is_cancelled and not writer_error:
                 process_completed_frame(pending_frames.popleft())
 
+            while pending_frames:
+                _, _, _, _, _, _, _, f_stream = pending_frames.popleft()
+                if f_stream != 0 and HAS_CUDA:
+                    try:
+                        f_stream.synchronize()
+                    except Exception:
+                        pass
+
             if not self.is_cancelled and not writer_error:
                 encode_queue.put(None)
                 if encoder_thread:
@@ -559,21 +598,29 @@ class BaseVideoRenderWorker(BaseFractalWorker):
             else:
                 safe_queue_drain_and_terminate(encode_queue)
                 if encoder_thread:
-                    encoder_thread.join(timeout=1.0)
+                    encoder_thread.join(timeout=5.0)
 
             if self.is_cancelled:
                 return
             if writer_error:
                 raise RuntimeError(writer_error[0])
-            self.finished.emit(self.output_path, time.perf_counter() - t0)
             self.export_finished.emit(self.output_path, time.perf_counter() - t0)
         except Exception as e:
+            while pending_frames:
+                _, _, _, _, _, _, _, f_stream = pending_frames.popleft()
+                if f_stream != 0 and HAS_CUDA:
+                    try:
+                        f_stream.synchronize()
+                    except Exception:
+                        pass
             safe_queue_drain_and_terminate(encode_queue)
-            if writer_gen:
+            if encoder_thread is not None and encoder_thread.is_alive():
+                encoder_thread.join(timeout=5.0)
+            if writer_gen and (encoder_thread is None or not encoder_thread.is_alive()):
                 try:
                     writer_gen.close()
                 except Exception:
                     pass
             self.error.emit(str(e))
         finally:
-            clear_scratch_buffer_pool()
+            release_worker_slot()

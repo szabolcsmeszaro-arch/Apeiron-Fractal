@@ -4,6 +4,7 @@ from workers.base import (
     safe_queue_drain_and_terminate,
 )
 from workers.image_workers import (
+    GeneralMandelbrotMorphImageWorker,
     ImageRenderWorker,
     ImageSequenceRenderWorker,
     MosaicRenderWorker,
@@ -21,6 +22,7 @@ __all__ = [
     "ImageRenderWorker",
     "ImageSequenceRenderWorker",
     "MosaicRenderWorker",
+    "GeneralMandelbrotMorphImageWorker",
     "UnifiedVideoRenderWorker",
     "GeneralMandelbrotMorphVideoWorker",
     "IterationRevealVideoWorker",

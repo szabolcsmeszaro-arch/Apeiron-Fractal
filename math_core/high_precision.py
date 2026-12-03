@@ -15,8 +15,8 @@ except ImportError:
 
 
 def to_dd(dec_val):
-    """Converts a Decimal value to a double-double (hi, lo) float64 pair."""
-    d = Decimal(dec_val)
+    """Converts a Decimal or scalar value to a double-double (hi, lo) float64 pair."""
+    d = dec_val if isinstance(dec_val, Decimal) else Decimal(str(dec_val))
     hi = float(d)
     return hi, float(d - Decimal(hi))
 
@@ -40,14 +40,14 @@ def _c_mul(ar, ai, br, bi):
 
 @njit(inline='always')
 def _pow2_f64(n):
-    if n >= 1023:
+    if n >= 1024:
         return 1.7976931348623157e+308
-    if n <= -1074:
+    if n < -1074:
         return 0.0
     return math.ldexp(1.0, int(n))
 
 
-@njit(fastmath=True)
+@njit
 def _jit_compute_bbsa_coeffs(
     ref_re, ref_im, ref_len, max_r, fractal_type,
     bbsa_tol, bbsa_order, gen_n, gen_kr, gen_ki,
@@ -103,7 +103,8 @@ def _jit_compute_bbsa_coeffs(
             best_a7_r = 0.0; best_a7_i = 0.0
             best_a8_r = 0.0; best_a8_i = 0.0
 
-            for k in range(ref_len):
+            max_k = max(0, ref_len - 2)
+            for k in range(max_k):
                 c1_r = 2.0 * ref_re[k]
                 c1_i = 2.0 * ref_im[k]
 
@@ -168,16 +169,19 @@ def _jit_compute_bbsa_coeffs(
                 n8_r = t_r + q8_r; n8_i = t_i + q8_i
 
                 mag_A = math.sqrt(n1_r * n1_r + n1_i * n1_i)
+                mag_B = math.sqrt(n2_r * n2_r + n2_i * n2_i)
                 mag_H = math.sqrt(n8_r * n8_r + n8_i * n8_i)
-                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_H) or math.isinf(mag_H):
+                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_B) or math.isinf(mag_B) or math.isnan(mag_H) or math.isinf(mag_H):
                     break
 
                 linear_term = mag_A
                 error_term = math.sqrt(q9_r * q9_r + q9_i * q9_i) + mag_H * 0.1
 
-                if linear_term > 0.0:
-                    if (error_term / linear_term) > tol_threshold or linear_term > linear_bound:
+                if linear_term <= 0.0:
+                    if error_term > 0.0 or mag_B > linear_bound:
                         break
+                elif (error_term / linear_term) > tol_threshold or linear_term > linear_bound:
+                    break
 
                 a1_r = n1_r; a1_i = n1_i
                 a2_r = n2_r; a2_i = n2_i
@@ -222,7 +226,8 @@ def _jit_compute_bbsa_coeffs(
             best_a3_r = 0.0; best_a3_i = 0.0
             best_a4_r = 0.0; best_a4_i = 0.0
 
-            for k in range(ref_len):
+            max_k = max(0, ref_len - 2)
+            for k in range(max_k):
                 c1_r = 2.0 * ref_re[k]
                 c1_i = 2.0 * ref_im[k]
 
@@ -253,16 +258,19 @@ def _jit_compute_bbsa_coeffs(
                 n4_r = t_r + q4_r; n4_i = t_i + q4_i
 
                 mag_A = math.sqrt(n1_r * n1_r + n1_i * n1_i)
+                mag_B = math.sqrt(n2_r * n2_r + n2_i * n2_i)
                 mag_D = math.sqrt(n4_r * n4_r + n4_i * n4_i)
-                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_D) or math.isinf(mag_D):
+                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_B) or math.isinf(mag_B) or math.isnan(mag_D) or math.isinf(mag_D):
                     break
 
                 linear_term = mag_A
                 error_term = math.sqrt(q5_r * q5_r + q5_i * q5_i) + mag_D * 0.1
 
-                if linear_term > 0.0:
-                    if (error_term / linear_term) > bbsa_tol or linear_term > linear_bound:
+                if linear_term <= 0.0:
+                    if error_term > 0.0 or mag_B > linear_bound:
                         break
+                elif (error_term / linear_term) > bbsa_tol or linear_term > linear_bound:
+                    break
 
                 a1_r = n1_r; a1_i = n1_i
                 a2_r = n2_r; a2_i = n2_i
@@ -303,7 +311,8 @@ def _jit_compute_bbsa_coeffs(
             best_a7_r = 0.0; best_a7_i = 0.0
             best_a8_r = 0.0; best_a8_i = 0.0
 
-            for k in range(ref_len):
+            max_k = max(0, ref_len - 2)
+            for k in range(max_k):
                 xr = ref_re[k]; xi = ref_im[k]
                 x2_r, x2_i = _c_mul(xr, xi, xr, xi)
                 c1_r = 3.0 * x2_r + gen_kr
@@ -405,16 +414,19 @@ def _jit_compute_bbsa_coeffs(
                 n8_r = t1_r + t2_r + w8_r; n8_i = t1_i + t2_i + w8_i
 
                 mag_A = math.sqrt(n1_r * n1_r + n1_i * n1_i)
+                mag_G = math.sqrt(n7_r * n7_r + n7_i * n7_i)
                 mag_H = math.sqrt(n8_r * n8_r + n8_i * n8_i)
-                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_H) or math.isinf(mag_H):
+                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_G) or math.isinf(mag_G) or math.isnan(mag_H) or math.isinf(mag_H):
                     break
 
                 linear_term = mag_A
-                error_term = mag_H * 0.1
+                error_term = mag_H * 0.1 + mag_G * 0.1
 
-                if linear_term > 0.0:
-                    if (error_term / linear_term) > tol_threshold or linear_term > linear_bound:
+                if linear_term <= 0.0:
+                    if error_term > 0.0:
                         break
+                elif (error_term / linear_term) > tol_threshold or linear_term > linear_bound:
+                    break
 
                 a1_r = n1_r; a1_i = n1_i
                 a2_r = n2_r; a2_i = n2_i
@@ -457,7 +469,8 @@ def _jit_compute_bbsa_coeffs(
             best_a3_r = 0.0; best_a3_i = 0.0
             best_a4_r = 0.0; best_a4_i = 0.0
 
-            for k in range(ref_len):
+            max_k = max(0, ref_len - 2)
+            for k in range(max_k):
                 xr = ref_re[k]; xi = ref_im[k]
                 x2_r, x2_i = _c_mul(xr, xi, xr, xi)
                 c1_r = 3.0 * x2_r + gen_kr
@@ -497,16 +510,19 @@ def _jit_compute_bbsa_coeffs(
                 n4_r = t1_r + t2_r + w4_r; n4_i = t1_i + t2_i + w4_i
 
                 mag_A = math.sqrt(n1_r * n1_r + n1_i * n1_i)
+                mag_C = math.sqrt(n3_r * n3_r + n3_i * n3_i)
                 mag_D = math.sqrt(n4_r * n4_r + n4_i * n4_i)
-                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_D) or math.isinf(mag_D):
+                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_C) or math.isinf(mag_C) or math.isnan(mag_D) or math.isinf(mag_D):
                     break
 
                 linear_term = mag_A
-                error_term = mag_D * 0.1
+                error_term = mag_D * 0.1 + mag_C * 0.1
 
-                if linear_term > 0.0:
-                    if (error_term / linear_term) > bbsa_tol or linear_term > linear_bound:
+                if linear_term <= 0.0:
+                    if error_term > 0.0:
                         break
+                elif (error_term / linear_term) > bbsa_tol or linear_term > linear_bound:
+                    break
 
                 a1_r = n1_r; a1_i = n1_i
                 a2_r = n2_r; a2_i = n2_i
@@ -916,9 +932,20 @@ def cache_reference_orbit(cx_dec, cy_dec, pw_dec, max_iter, ref_re, ref_im, ref_
             _REFERENCE_ORBIT_CACHE.pop()
 
 
+def _is_cancelled(cancel_token):
+    if cancel_token is None:
+        return False
+    if callable(cancel_token):
+        return bool(cancel_token())
+    if hasattr(cancel_token, 'is_set'):
+        return bool(cancel_token.is_set())
+    return bool(cancel_token)
+
+
 def find_optimal_reference_orbit(cx_dec, cy_dec, pw_dec, ph_dec, max_iter, screen_w, screen_h,
                                  fractal_type=0, julia_cx=0.0, julia_cy=0.0,
-                                 gen_n=3, gen_kr=0.25, gen_ki=1.0, is_floatexp=False):
+                                 gen_n=3, gen_kr=0.25, gen_ki=1.0, is_floatexp=False,
+                                 allow_candidate_probes=True, cancel_token=None):
     """Probes candidate screen locations to find the longest-surviving reference orbit,
     with intelligent persistent caching across viewport pans and translations.
     """
@@ -991,7 +1018,7 @@ def find_optimal_reference_orbit(cx_dec, cy_dec, pw_dec, ph_dec, max_iter, scree
     best_u, best_v = 0.5, 0.5
 
     # 3. If center already has >= 60% survival, it is optimal (BBSA achieves near-maximal skip).
-    if ref_len < int(max_iter * 0.6) and (pw_dec >= Decimal("1e-10000")):
+    if allow_candidate_probes and not _is_cancelled(cancel_token) and ref_len < int(max_iter * 0.6) and (pw_dec >= Decimal("1e-10000")):
         candidates_uv = [
             (0.35, 0.35), (0.65, 0.35), (0.35, 0.65), (0.65, 0.65),
             (0.5, 0.25), (0.5, 0.75), (0.25, 0.5), (0.75, 0.5),
@@ -1008,6 +1035,8 @@ def find_optimal_reference_orbit(cx_dec, cy_dec, pw_dec, ph_dec, max_iter, scree
 
             def _probe_worker(uv):
                 u, v = uv
+                if _is_cancelled(cancel_token):
+                    return 0, cx_dec, cy_dec, 0.5, 0.5
                 with gmpy2.local_context(precision=bits_needed):
                     cand_x_mpfr = gmpy2.fma(gmpy2.mpfr(u), pw_mpfr, x_min_mpfr)
                     cand_y_mpfr = y_max_mpfr - gmpy2.mpfr(v) * ph_mpfr
@@ -1022,6 +1051,8 @@ def find_optimal_reference_orbit(cx_dec, cy_dec, pw_dec, ph_dec, max_iter, scree
         else:
             def _probe_worker(uv):
                 u, v = uv
+                if _is_cancelled(cancel_token):
+                    return 0, cx_dec, cy_dec, 0.5, 0.5
                 ensure_decimal_precision(pw_dec)
                 cand_x = x_min_dec + Decimal(str(u)) * pw_dec
                 cand_y = y_max_dec - Decimal(str(v)) * ph_dec
@@ -1036,43 +1067,47 @@ def find_optimal_reference_orbit(cx_dec, cy_dec, pw_dec, ph_dec, max_iter, scree
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             probe_results = list(executor.map(_probe_worker, candidates_uv))
 
-        # Require candidate survival to strictly exceed center survival by at least 20%
-        # to justify moving away from the geometric center of the viewport.
-        best_esc = max(int(ref_len * 1.2), ref_len + 32)
-        best_cand_cx = cx_dec
-        best_cand_cy = cy_dec
-        best_cand_u = 0.5
-        best_cand_v = 0.5
+        if not _is_cancelled(cancel_token):
+            # Require candidate survival to strictly exceed center survival by at least 20%
+            # to justify moving away from the geometric center of the viewport.
+            best_esc = max(int(ref_len * 1.2), ref_len + 32)
+            best_cand_cx = cx_dec
+            best_cand_cy = cy_dec
+            best_cand_u = 0.5
+            best_cand_v = 0.5
 
-        for esc, cand_x, cand_y, u, v in probe_results:
-            if esc > best_esc:
-                best_esc = esc
-                best_cand_cx = cand_x
-                best_cand_cy = cand_y
-                best_cand_u = u
-                best_cand_v = v
+            for esc, cand_x, cand_y, u, v in probe_results:
+                if esc > best_esc:
+                    best_esc = esc
+                    best_cand_cx = cand_x
+                    best_cand_cy = cand_y
+                    best_cand_u = u
+                    best_cand_v = v
 
-        if best_cand_cx != cx_dec or best_cand_cy != cy_dec:
-            cand_re, cand_im, cand_len = compute_single_highprec_orbit(
-                best_cand_cx, best_cand_cy, max_iter, fractal_type, julia_cx, julia_cy,
-                bits_needed, gen_n=gen_n, gen_kr=gen_kr, gen_ki=gen_ki
-            )
-            # Only adopt the candidate if its actual full orbit survival exceeds the center's survival
-            if cand_len > ref_len:
-                ref_re, ref_im, ref_len = cand_re, cand_im, cand_len
-                best_cx_dec = best_cand_cx
-                best_cy_dec = best_cand_cy
-                best_u = best_cand_u
-                best_v = best_cand_v
+            if best_cand_cx != cx_dec or best_cand_cy != cy_dec:
+                cand_re, cand_im, cand_len = compute_single_highprec_orbit(
+                    best_cand_cx, best_cand_cy, max_iter, fractal_type, julia_cx, julia_cy,
+                    bits_needed, gen_n=gen_n, gen_kr=gen_kr, gen_ki=gen_ki
+                )
+                # Only adopt the candidate if its actual full orbit survival exceeds the center's survival
+                if cand_len > ref_len:
+                    ref_re, ref_im, ref_len = cand_re, cand_im, cand_len
+                    best_cx_dec = best_cand_cx
+                    best_cy_dec = best_cand_cy
+                    best_u = best_cand_u
+                    best_v = best_cand_v
 
     # Fallback safeguard: If candidate probes did not exceed best_entry's survival, retain best_entry
-    # ONLY if best_entry is eligible for reuse (matching regime, valid scale, and inside viewport)
+    # ONLY if best_entry is eligible for reuse (matching regime, valid scale, inside viewport, and not truncated)
     with _ORBIT_CACHE_LOCK:
-        if best_entry is not None and best_entry in _REFERENCE_ORBIT_CACHE and best_entry['ref_len'] > ref_len:
-            best_u = float((best_entry['cx_dec'] - x_min_dec) / pw_dec)
-            best_v = float((y_max_dec - best_entry['cy_dec']) / ph_dec)
-            return (best_entry['cx_dec'], best_entry['cy_dec'], best_u, best_v,
-                    best_entry['ref_re'], best_entry['ref_im'], min(best_entry['ref_len'], max_iter))
+        if best_entry is not None and any(e is best_entry for e in _REFERENCE_ORBIT_CACHE) and best_entry['ref_len'] > ref_len:
+            entry_max_iter = best_entry.get('max_iter', best_entry['ref_len'])
+            is_natural_escape = (best_entry['ref_len'] < entry_max_iter)
+            if is_natural_escape or best_entry['ref_len'] >= max_iter:
+                best_u = float((best_entry['cx_dec'] - x_min_dec) / pw_dec)
+                best_v = float((y_max_dec - best_entry['cy_dec']) / ph_dec)
+                return (best_entry['cx_dec'], best_entry['cy_dec'], best_u, best_v,
+                        best_entry['ref_re'], best_entry['ref_im'], min(best_entry['ref_len'], max_iter))
 
     # Cache orbit (LRU with capacity 16)
     with _ORBIT_CACHE_LOCK:
@@ -1098,15 +1133,16 @@ def find_optimal_reference_orbit(cx_dec, cy_dec, pw_dec, ph_dec, max_iter, scree
     return best_cx_dec, best_cy_dec, best_u, best_v, ref_re, ref_im, ref_len
 
 
-@njit(fastmath=True)
+@njit
 def _jit_build_bla_table(ref_re, ref_im, ref_len, fractal_type, tol, max_levels,
-                         gen_n=3, gen_kr=0.25, gen_ki=1.0):
+                         gen_n=3, gen_kr=0.25, gen_ki=1.0, max_dc=0.0):
     bla_table = np.zeros((max_levels, ref_len, 5), dtype=np.float64)
 
     if fractal_type not in (0, 2, 4) or ref_len < 4 or tol <= 0.0:
         return bla_table
 
     tol_sq_4 = 4.0 * tol * tol
+    b0_val = 0.0 if fractal_type == 2 else 1.0
 
     # Level 0: single-step recurrence
     for k in range(ref_len - 1):
@@ -1116,7 +1152,7 @@ def _jit_build_bla_table(ref_re, ref_im, ref_len, fractal_type, tol, max_levels,
         if fractal_type in (0, 2):
             bla_table[0, k, 0] = 2.0 * rx
             bla_table[0, k, 1] = 2.0 * ry
-            bla_table[0, k, 2] = 1.0
+            bla_table[0, k, 2] = b0_val
             bla_table[0, k, 3] = 0.0
             r_sq = tol_sq_4 * r_mag2
             if r_sq > 0.25:
@@ -1214,16 +1250,25 @@ def _jit_build_bla_table(ref_re, ref_im, ref_len, fractal_type, tol, max_levels,
                     bla_table[d, k, 4] = 0.0
                     continue
 
-                bla_table[d, k, 0] = ar
-                bla_table[d, k, 1] = ai
-                bla_table[d, k, 2] = br
-                bla_table[d, k, 3] = bi
+                # Account for |B1| * max_dc in the triangle inequality: |A1|*|dz| + |B1|*|dc| < r2
+                if fractal_type == 2:
+                    r2_eff_sq = r2_sq
+                elif max_dc > 0.0:
+                    b1_mag = math.sqrt(b1_r * b1_r + b1_i * b1_i)
+                    rem = math.sqrt(r2_sq) - b1_mag * max_dc
+                    if rem <= 0.0:
+                        bla_table[d, k, 4] = 0.0
+                        continue
+                    r2_eff_sq = rem * rem
+                else:
+                    r2_eff_sq = 0.25 * r2_sq
 
-                # r_sq = min(r1_sq, 0.25 * r2_sq / |A1|^2) to account for B1*dc triangle inequality
                 a1_mag2 = a1_r * a1_r + a1_i * a1_i
                 if a1_mag2 > 1e-300:
-                    r2_scaled_sq = (0.25 * r2_sq) / a1_mag2
+                    r2_scaled_sq = r2_eff_sq / a1_mag2
                     r_cand = r1_sq if r1_sq < r2_scaled_sq else r2_scaled_sq
+                elif fractal_type != 2 and max_dc <= 0.0:
+                    r_cand = 0.0
                 else:
                     r_cand = r1_sq
 
@@ -1233,6 +1278,11 @@ def _jit_build_bla_table(ref_re, ref_im, ref_len, fractal_type, tol, max_levels,
                     bla_table[d, k, 4] = 0.25
                 else:
                     bla_table[d, k, 4] = r_cand
+
+                bla_table[d, k, 0] = ar
+                bla_table[d, k, 1] = ai
+                bla_table[d, k, 2] = br
+                bla_table[d, k, 3] = bi
 
         step = step_next
 
@@ -1244,12 +1294,13 @@ _BLA_CACHE_LOCK = threading.Lock()
 
 
 def build_bla_table(ref_re, ref_im, ref_len, fractal_type=0, tol=1e-6, max_levels=16,
-                    gen_n=3, gen_kr=0.25, gen_ki=1.0):
+                    gen_n=3, gen_kr=0.25, gen_ki=1.0, max_dc=0.0):
     """Precomputes dyadic Bilinear Approximation (BLA) leap tables for perturbation acceleration."""
     if fractal_type not in (0, 2, 4) or ref_len < 4 or tol <= 0.0:
         return np.zeros((1, 1, 1), dtype=np.float64)
+    dc_bound = float(max_dc) if (max_dc is not None and math.isfinite(float(max_dc)) and float(max_dc) > 0.0) else 0.0
     sample_pt = (float(ref_re[0]), float(ref_re[min(5, ref_len-1)]), float(ref_im[min(5, ref_len-1)])) if ref_len > 0 else (0.0, 0.0, 0.0)
-    cache_key = (id(ref_re), sample_pt, int(ref_len), int(fractal_type), float(tol), int(max_levels), int(gen_n), float(gen_kr), float(gen_ki))
+    cache_key = (id(ref_re), sample_pt, int(ref_len), int(fractal_type), float(tol), int(max_levels), int(gen_n), float(gen_kr), float(gen_ki), dc_bound)
     with _BLA_CACHE_LOCK:
         if cache_key in _BLA_CACHE:
             cached_ref, cached_table = _BLA_CACHE[cache_key]
@@ -1258,7 +1309,7 @@ def build_bla_table(ref_re, ref_im, ref_len, fractal_type=0, tol=1e-6, max_level
 
     table = _jit_build_bla_table(
         ref_re, ref_im, int(ref_len), int(fractal_type), float(tol), int(max_levels),
-        int(gen_n), float(gen_kr), float(gen_ki)
+        int(gen_n), float(gen_kr), float(gen_ki), dc_bound
     )
     with _BLA_CACHE_LOCK:
         if len(_BLA_CACHE) > 16:

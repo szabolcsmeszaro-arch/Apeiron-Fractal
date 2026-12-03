@@ -1,5 +1,8 @@
 import os
+import struct
+import threading
 import types
+import zlib
 import matplotlib.pyplot as plt
 import numpy as np
 from numba import cuda
@@ -94,8 +97,53 @@ def resolve_colormap(cmap_name):
             cmap = None
     return cmap if test_colormap_callable(cmap) else plt.get_cmap('inferno')
 
-def save_image_buffer(path, buf, is_hdr=False):
+def _write_streaming_png(path, buf, is_hdr=False):
+    """Streaming PNG encoder without Qt's 2 GiB QImage limit (supports gigapixel 8-bit & 16-bit HDR PNGs)."""
     h, w, _ = buf.shape
+
+    def _chunk(tag, payload):
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    bit_depth = 16 if is_hdr else 8
+    ihdr = struct.pack(">IIBBBBB", w, h, bit_depth, 2, 0, 0, 0)
+    compressor = zlib.compressobj(level=3)
+
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        f.write(_chunk(b"IHDR", ihdr))
+        for y in range(h):
+            row = buf[y]
+            row_bytes = row.astype(">u2", copy=False).tobytes() if is_hdr else row.astype(np.uint8, copy=False).tobytes()
+            data = compressor.compress(b"\x00" + row_bytes)
+            if data:
+                f.write(_chunk(b"IDAT", data))
+        tail = compressor.flush()
+        if tail:
+            f.write(_chunk(b"IDAT", tail))
+        f.write(_chunk(b"IEND", b""))
+
+
+def save_image_buffer(path, buf, is_hdr=False):
+    buf = np.ascontiguousarray(buf)
+    h, w, _ = buf.shape
+    ext = os.path.splitext(path)[1].lower()
+    if ext in ('.jpg', '.jpeg'):
+        fmt = "JPG"
+    elif ext == '.bmp':
+        fmt = "BMP"
+    elif ext in ('.png', ''):
+        fmt = "PNG"
+    else:
+        raise ValueError(f"Unsupported image format extension '{ext}' for:\n{path}")
+
+    # Qt5 QImage enforces a strict INT_MAX (~2 GiB) total byte limit.
+    # For gigapixel PNGs exceeding this threshold (including HDR RGBA64 conversion), stream directly.
+    qimage_bytes = h * w * (8 if is_hdr else 3)
+    if fmt == "PNG" and qimage_bytes >= 1_900_000_000:
+        _write_streaming_png(path, buf, is_hdr=is_hdr)
+        return
+
     if is_hdr:
         rgba16 = np.empty((h, w, 4), dtype=np.uint16)
         rgba16[:, :, :3] = buf
@@ -103,36 +151,47 @@ def save_image_buffer(path, buf, is_hdr=False):
         qimg = QImage(rgba16.data, w, h, 8 * w, QImage.Format_RGBA64)
     else:
         qimg = QImage(buf.data, w, h, 3 * w, QImage.Format_RGB888)
-    ext = os.path.splitext(path)[1].lower()
-    fmt = "PNG"
-    if ext in ('.jpg', '.jpeg'):
-        fmt = "JPG"
-    elif ext == '.bmp':
-        fmt = "BMP"
-    if not qimg.save(path, fmt):
+    if qimg.isNull() or not qimg.save(path, fmt):
+        if fmt == "PNG":
+            _write_streaming_png(path, buf, is_hdr=is_hdr)
+            return
         raise RuntimeError(f"Failed to save image to:\n{path}")
 
+
+_CMAP_LOCK = threading.Lock()
 GPU_CMAP_LUT_CACHE = {}
 CPU_CMAP_LUT_CACHE = {}
 
+
 def get_cpu_cmap_lut(cmap_name, lut_size=2048, is_hdr=False):
     key = (cmap_name, lut_size, is_hdr)
-    if key not in CPU_CMAP_LUT_CACHE:
-        cmap = resolve_colormap(cmap_name)
-        scale = 65535.0 if is_hdr else 255.0
-        rgb_f = (cmap(np.linspace(0, 1, lut_size))[:, :3] * scale).astype(np.float32)
-        CPU_CMAP_LUT_CACHE[key] = rgb_f
-    return CPU_CMAP_LUT_CACHE[key]
+    with _CMAP_LOCK:
+        cached = CPU_CMAP_LUT_CACHE.get(key)
+        if cached is not None:
+            return cached
+    cmap = resolve_colormap(cmap_name)
+    scale = 65535.0 if is_hdr else 255.0
+    rgb_f = (cmap(np.linspace(0, 1, lut_size))[:, :3] * scale).astype(np.float32)
+    with _CMAP_LOCK:
+        if key not in CPU_CMAP_LUT_CACHE:
+            CPU_CMAP_LUT_CACHE[key] = rgb_f
+        return CPU_CMAP_LUT_CACHE[key]
+
 
 def get_gpu_cmap_lut(cmap_name, lut_size=2048, is_hdr=False):
     key = (cmap_name, lut_size, is_hdr)
-    if key not in GPU_CMAP_LUT_CACHE:
-        cpu_lut = get_cpu_cmap_lut(cmap_name, lut_size=lut_size, is_hdr=is_hdr)
-        GPU_CMAP_LUT_CACHE[key] = cuda.to_device(cpu_lut)
-    return GPU_CMAP_LUT_CACHE[key]
+    with _CMAP_LOCK:
+        cached = GPU_CMAP_LUT_CACHE.get(key)
+        if cached is not None:
+            return cached
+    cpu_lut = get_cpu_cmap_lut(cmap_name, lut_size=lut_size, is_hdr=is_hdr)
+    with _CMAP_LOCK:
+        if key not in GPU_CMAP_LUT_CACHE:
+            GPU_CMAP_LUT_CACHE[key] = cuda.to_device(cpu_lut)
+        return GPU_CMAP_LUT_CACHE[key]
 
 
 def clear_gpu_cmap_cache():
     """Clears all cached GPU colormap lookup tables to ensure clean re-allocation upon device reset."""
-    global GPU_CMAP_LUT_CACHE
-    GPU_CMAP_LUT_CACHE.clear()
+    with _CMAP_LOCK:
+        GPU_CMAP_LUT_CACHE.clear()

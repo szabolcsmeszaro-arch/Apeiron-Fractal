@@ -16,6 +16,7 @@ class UnifiedVideoRenderWorker(BaseVideoRenderWorker):
         super().__init__(output_path, target_w, target_h, fps, bitrate_kbps, duration_sec, max_iter, cmap_name,
                          rate_control=rate_control, crf=crf, **kwargs)
         self.waypoints = [(Decimal(str(wp[0])), Decimal(str(wp[1])), Decimal(str(wp[2]))) for wp in waypoints]
+        ensure_decimal_precision(min(wp[2] for wp in self.waypoints), extra_digits=100)
         self.is_simple_zoom = (len(self.waypoints) == 2)
         if self.is_simple_zoom:
             self.start_cx, self.start_cy, self.start_w = self.waypoints[0]
@@ -29,11 +30,9 @@ class UnifiedVideoRenderWorker(BaseVideoRenderWorker):
             self.delta_log_w = self.delta_log10_w * 2.3025850929940456840179914546843642
             self.has_zoom = abs(self.delta_log10_w) > 1e-9
             self.is_zoom_in = (self.start_w > self.end_w)
-            ensure_decimal_precision(self.start_w, extra_digits=100)
         else:
             self.total_segments = len(self.waypoints) - 1
             self._build_segment_arc_length_lut()
-            ensure_decimal_precision(self.waypoints[0][2], extra_digits=100)
 
     def _build_segment_arc_length_lut(self):
         """Precomputes scale-space optical arc lengths for each segment to ensure uniform speed."""
@@ -50,21 +49,26 @@ class UnifiedVideoRenderWorker(BaseVideoRenderWorker):
             d_log_w = (log10_1 - log10_0) * 2.3025850929940456840179914546843642
             
             # Scale-relative displacement
+            min_w = min(w0, w1)
             max_w = max(w0, w1)
             if max_w > Decimal("0"):
-                ensure_decimal_precision(max_w, extra_digits=50)
+                ensure_decimal_precision(min_w if min_w > Decimal("0") else max_w, extra_digits=50)
                 try:
                     dx_rel = float((cx1 - cx0) / max_w)
                     dy_rel = float((cy1 - cy0) / max_w)
                 except (OverflowError, decimal.DecimalException):
-                    dx_rel = 1e6 if cx1 > cx0 else -1e6
-                    dy_rel = 1e6 if cy1 > cy0 else -1e6
+                    dx_rel = 1e6 if cx1 > cx0 else (-1e6 if cx1 < cx0 else 0.0)
+                    dy_rel = 1e6 if cy1 > cy0 else (-1e6 if cy1 < cy0 else 0.0)
+                if not math.isfinite(dx_rel) or abs(dx_rel) > 1e6:
+                    dx_rel = 1e6 if cx1 > cx0 else (-1e6 if cx1 < cx0 else 0.0)
+                if not math.isfinite(dy_rel) or abs(dy_rel) > 1e6:
+                    dy_rel = 1e6 if cy1 > cy0 else (-1e6 if cy1 < cy0 else 0.0)
             else:
                 dx_rel = 0.0
                 dy_rel = 0.0
-            d_pan = math.sqrt(dx_rel * dx_rel + dy_rel * dy_rel)
+            d_pan = math.hypot(dx_rel, dy_rel)
 
-            ds = math.sqrt(d_log_w * d_log_w + d_pan * d_pan)
+            ds = math.hypot(d_log_w, d_pan)
             ds = max(1e-6, ds)
             self.seg_arc_lengths.append(ds)
             cum += ds
@@ -191,11 +195,12 @@ class IterationRevealVideoWorker(BaseVideoRenderWorker):
                  rate_control="crf", crf=16, **kwargs):
         super().__init__(output_path, target_w, target_h, fps, bitrate_kbps, duration_sec, max_iter, cmap_name,
                          rate_control=rate_control, crf=crf, **kwargs)
+        self.dynamic_iter_mode = "Off"
         self.cx = Decimal(str(cx))
         self.cy = Decimal(str(cy))
         self.w = Decimal(str(w))
         self.start_iter = max(1, int(start_iter))
-        self.end_iter = max(self.start_iter, int(end_iter))
+        self.end_iter = max(1, int(end_iter))
         self.sweep_curve = str(sweep_curve).lower()
 
     def get_frame_state(self, i, total_frames):

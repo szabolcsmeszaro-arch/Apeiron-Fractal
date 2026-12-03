@@ -14,6 +14,7 @@ from config import (
 )
 from math_core.cuda_kernels import HAS_CUDA
 from math_core.engine import clear_scratch_buffer_pool
+from workers.base import has_active_workers
 from workers.image_workers import (
     GeneralMandelbrotMorphImageWorker, ImageRenderWorker, ImageSequenceRenderWorker, MosaicRenderWorker
 )
@@ -33,7 +34,7 @@ def _register_lingering_worker(worker):
 
     def _cleanup(*args):
         _ACTIVE_EXPORT_WORKERS.discard(worker)
-        if not _ACTIVE_EXPORT_WORKERS:
+        if not _ACTIVE_EXPORT_WORKERS and not has_active_workers():
             try:
                 clear_scratch_buffer_pool()
             except Exception:
@@ -123,7 +124,7 @@ class BaseExportDialog(QDialog):
                     _register_lingering_worker(w)
                     super().done(r)
                     return
-        if not _ACTIVE_EXPORT_WORKERS:
+        if not _ACTIVE_EXPORT_WORKERS and not has_active_workers():
             clear_scratch_buffer_pool()
         super().done(r)
 
@@ -276,7 +277,8 @@ class BaseExportDialog(QDialog):
         if hasattr(self, 'intra_progress_container') and self.intra_progress_container is not None:
             self.intra_progress_container.setVisible(checked)
         if hasattr(self, 'worker') and self.worker is not None:
-            self.worker.use_strip_rendering = bool(checked)
+            if not (hasattr(self.worker, 'isRunning') and self.worker.isRunning()):
+                self.worker.use_strip_rendering = bool(checked)
 
     def on_strip_progress(self, current, total, stage=""):
         if hasattr(self, 'intra_progress_bar') and self.intra_progress_bar is not None:
@@ -362,13 +364,15 @@ class ImageExportDialog(BaseExportDialog):
             return
 
         w_tag = f"_{Decimal(str(self.params['target_w'])):.6e}"
+        prefix = self.prefix_edit.text().strip() or "fractal_image"
         path = os.path.join(output_dir,
-            f"{self.prefix_edit.text().strip()}_{self.res_combo.currentText()}_{ssaa_factor}xSSAA{'_16bitHDR' if is_hdr else ''}_{Decimal(str(self.params['target_cx'])):.6e}_{Decimal(str(self.params['target_cy'])):.6e}{w_tag}.png"
+            f"{prefix}_{self.res_combo.currentText()}_{ssaa_factor}xSSAA{'_16bitHDR' if is_hdr else ''}_{Decimal(str(self.params['target_cx'])):.6e}_{Decimal(str(self.params['target_cy'])):.6e}{w_tag}.png"
         )
 
         self.save_btn.setEnabled(False)
         self.save_btn.setText("Rendering & Saving...")
         self.save_btn.setStyleSheet(self.STYLE_BUSY)
+        self.strip_check.setEnabled(False)
         self.on_strip_progress(0, 32)
 
         self.worker = ImageRenderWorker(
@@ -387,6 +391,7 @@ class ImageExportDialog(BaseExportDialog):
         ))
         self.worker.error.connect(lambda err: (
             self.on_strip_progress(0, 32),
+            self.strip_check.setEnabled(True),
             self.save_btn.setEnabled(True),
             self.save_btn.setText("Save PNG"),
             self.save_btn.setStyleSheet(self.STYLE_DEFAULT),
@@ -501,24 +506,34 @@ class ImageSequenceExportDialog(BaseExportDialog):
 
     def calc_video_frames(self):
         fps = 60
+        max_count = self.count_spin.maximum() if hasattr(self, 'count_spin') else 1000000
         user_wps = getattr(self.viewer, 'waypoints', []) if self.viewer else []
         if len(user_wps) >= 2:
             duration = max(15, len(user_wps) * 8)
-            return duration * fps
-        target_w = Decimal(str(self.params.get('target_w', '4.0')))
+            return min(max_count, duration * fps)
+        target_w = Decimal(str(user_wps[0][2])) if len(user_wps) == 1 else Decimal(str(self.params.get('target_w', '4.0')))
         default_start_w = FRACTAL_DEFAULTS.get(self.params.get('fractal_type', 0), (0, 0, Decimal("4.0")))[2]
         if target_w > Decimal("0") and default_start_w > target_w:
             orders = max(0.0, decimal_log10(default_start_w) - decimal_log10(target_w))
             duration = max(5, min(86400, int(0.6 * round(orders * 4.0))))
-            return duration * fps
-        return 10 * fps
+            return min(max_count, duration * fps)
+        return min(max_count, 10 * fps)
 
     def on_calc_video_frames(self):
         frames = self.calc_video_frames()
         self.count_spin.setValue(frames)
-        duration_sec = frames // 60
-        self.status_lbl.setText(f"Calculated {frames:,} images ({duration_sec}s equivalent at 60 fps).")
+        actual_frames = self.count_spin.value()
+        duration_sec = actual_frames // 60
+        self.status_lbl.setText(f"Calculated {actual_frames:,} images ({duration_sec}s equivalent at 60 fps).")
         self.status_lbl.setStyleSheet("color: #2563eb;")
+
+    def _notify_waypoint_observers(self):
+        if hasattr(self.viewer, 'canvas'):
+            self.viewer.canvas.update()
+        if self.viewer and hasattr(self.viewer, 'dialogs'):
+            for dlg in self.viewer.dialogs.values():
+                if dlg is not self and dlg.isVisible() and hasattr(dlg, 'sync_waypoints_ui'):
+                    dlg.sync_waypoints_ui()
 
     def sync_waypoints_ui(self):
         self.wp_list.clear()
@@ -532,8 +547,7 @@ class ImageSequenceExportDialog(BaseExportDialog):
         pt = (Decimal(str(cx)), Decimal(str(cy)), Decimal(str(w)))
         self.viewer.waypoints.append(pt)
         self.sync_waypoints_ui()
-        if hasattr(self.viewer, 'canvas'):
-            self.viewer.canvas.update()
+        self._notify_waypoint_observers()
 
     def on_add_current_view(self):
         self.add_waypoint(self.viewer.canvas.center_x, self.viewer.canvas.center_y, self.viewer.canvas.plot_width)
@@ -544,15 +558,13 @@ class ImageSequenceExportDialog(BaseExportDialog):
         if 0 <= row < len(waypoints):
             del waypoints[row]
             self.sync_waypoints_ui()
-            if hasattr(self.viewer, 'canvas'):
-                self.viewer.canvas.update()
+            self._notify_waypoint_observers()
 
     def on_clear_waypoints(self):
         if hasattr(self.viewer, 'waypoints'):
             self.viewer.waypoints.clear()
         self.sync_waypoints_ui()
-        if hasattr(self.viewer, 'canvas'):
-            self.viewer.canvas.update()
+        self._notify_waypoint_observers()
 
     def on_load_session(self):
         folder = self.dir_edit.text().strip() if hasattr(self, 'dir_edit') and self.dir_edit.text().strip() else os.path.expanduser("~")
@@ -578,14 +590,30 @@ class ImageSequenceExportDialog(BaseExportDialog):
                     self.res_combo.addItem(res_str)
                     self.res_combo.setCurrentText(res_str)
             if "ssaa_factor" in data:
-                ssaa_str = f"{data['ssaa_factor']}x"
-                idx = self.aa_combo.findText(ssaa_str)
+                ssaa_str = f"{int(data['ssaa_factor'])}x"
+                idx = self.aa_combo.findText(ssaa_str, Qt.MatchStartsWith)
                 if idx >= 0:
                     self.aa_combo.setCurrentIndex(idx)
             if "is_hdr" in data:
                 self.hdr_check.setChecked(bool(data["is_hdr"]))
             if "overlay_hud" in data:
                 self.hud_check.setChecked(bool(data["overlay_hud"]))
+
+            for k in (
+                'max_iter', 'cmap_name', 'color_scheme_id', 'precision_mode',
+                'fractal_type', 'julia_cx', 'julia_cy', 'bbsa_tol', 'bbsa_order',
+                'bbsa_accuracy', 'glitch_mode', 'dynamic_iter_mode', 'gen_n',
+                'gen_kr', 'gen_ki', 'edge_threshold', 'compute_device',
+                'cpu_threads', 'palette_offset', 'color_density', 'color_contrast'
+            ):
+                if k in data:
+                    self.params[k] = data[k]
+            if "center_x" in data:
+                self.params['target_cx'] = Decimal(str(data["center_x"]))
+            if "center_y" in data:
+                self.params['target_cy'] = Decimal(str(data["center_y"]))
+            if "plot_width" in data:
+                self.params['target_w'] = Decimal(str(data["plot_width"]))
 
             # Set directory to session file's parent folder
             session_dir = os.path.dirname(file_path)
@@ -599,28 +627,41 @@ class ImageSequenceExportDialog(BaseExportDialog):
                         (Decimal(str(wp["center_x"])), Decimal(str(wp["center_y"])), Decimal(str(wp["plot_width"])))
                         for wp in data["waypoints"]
                     ]
+                    if 'target_cx' not in data and 'center_x' not in data:
+                        self.params['target_cx'] = self.viewer.waypoints[-1][0]
+                        self.params['target_cy'] = self.viewer.waypoints[-1][1]
+                    if 'plot_width' not in data:
+                        self.params['target_w'] = self.viewer.waypoints[-1][2]
                 self.sync_waypoints_ui()
-                if hasattr(self.viewer, 'canvas'):
-                    self.viewer.canvas.update()
+                self._notify_waypoint_observers()
 
-            # Scan folder for existing frames
-            prefix = data.get("file_prefix", self.prefix_edit.text().strip())
-            num_imgs = data.get("num_images", self.count_spin.value())
+            # Scan folder for existing frames in O(F)
+            prefix = (data.get("file_prefix") or self.prefix_edit.text().strip() or "fractal_seq")
+            num_imgs = int(data.get("num_images", self.count_spin.value()))
             pad_digits = max(4, len(str(num_imgs)))
-            
-            existing_count = 0
+            prefix_head = f"{prefix}_"
+
+            existing_indices = set()
             try:
-                files = set(os.listdir(session_dir))
-                for i in range(1, num_imgs + 1):
-                    pfx = f"{prefix}_{i:0{pad_digits}d}_"
-                    for fname in files:
-                        if fname.startswith(pfx) and fname.endswith(".png"):
-                            fp = os.path.join(session_dir, fname)
-                            if os.path.exists(fp) and os.path.getsize(fp) > 1024:
-                                existing_count += 1
-                            break
+                for entry in os.scandir(session_dir):
+                    if not entry.is_file():
+                        continue
+                    fname = entry.name
+                    if not (fname.startswith(prefix_head) and fname.endswith(".png")):
+                        continue
+                    rest = fname[len(prefix_head):]
+                    sep_pos = rest.find('_')
+                    if sep_pos != pad_digits:
+                        continue
+                    idx_part = rest[:sep_pos]
+                    if not idx_part.isdigit():
+                        continue
+                    idx_num = int(idx_part)
+                    if 1 <= idx_num <= num_imgs and entry.stat().st_size > 1024:
+                        existing_indices.add(idx_num)
             except Exception:
                 pass
+            existing_count = len(existing_indices)
 
             pct = (existing_count / max(1, num_imgs)) * 100.0
             if existing_count > 0:
@@ -651,7 +692,7 @@ class ImageSequenceExportDialog(BaseExportDialog):
 
         bytes_per_sample = 2 if is_hdr else 1
         single_frame_bytes = target_w * target_h * 3 * bytes_per_sample
-        queue_buffer_pool = 3 * single_frame_bytes
+        queue_buffer_pool = 4 * single_frame_bytes
         save_overhead_bytes = target_w * target_h * (8 if is_hdr else 3)
         safety_headroom = 256 * 1024 * 1024
         required_ram = queue_buffer_pool + save_overhead_bytes + safety_headroom
@@ -662,6 +703,7 @@ class ImageSequenceExportDialog(BaseExportDialog):
         self.start_btn.setEnabled(False)
         self.start_btn.setText("Rendering Sequence...")
         self.start_btn.setStyleSheet(self.STYLE_BUSY)
+        self.strip_check.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.on_strip_progress(0, 32)
 
@@ -706,6 +748,7 @@ class ImageSequenceExportDialog(BaseExportDialog):
         ))
         self.worker.error.connect(lambda err: (
             self.on_strip_progress(0, 32),
+            self.strip_check.setEnabled(True),
             self.start_btn.setEnabled(True),
             self.start_btn.setText("Start Sequence Render"),
             self.start_btn.setStyleSheet(self.STYLE_DEFAULT),
@@ -822,6 +865,7 @@ class MosaicExportDialog(BaseExportDialog):
         self.start_btn.setEnabled(False)
         self.start_btn.setText("Rendering Mosaic...")
         self.start_btn.setStyleSheet(self.STYLE_BUSY)
+        self.strip_check.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.on_strip_progress(0, 32)
 
@@ -850,6 +894,7 @@ class MosaicExportDialog(BaseExportDialog):
         ))
         self.worker.error.connect(lambda err: (
             self.on_strip_progress(0, 32),
+            self.strip_check.setEnabled(True),
             self.start_btn.setEnabled(True),
             self.start_btn.setText("Export Mosaic Grid"),
             self.start_btn.setStyleSheet(self.STYLE_DEFAULT),
@@ -975,7 +1020,7 @@ class GeneralMandelbrotMorphImageExportDialog(BaseExportDialog):
 
         bytes_per_sample = 2 if is_hdr else 1
         single_frame_bytes = target_w * target_h * 3 * bytes_per_sample
-        queue_buffer_pool = 3 * single_frame_bytes
+        queue_buffer_pool = 4 * single_frame_bytes
         save_overhead_bytes = target_w * target_h * (8 if is_hdr else 3)
         safety_headroom = 256 * 1024 * 1024
         required_ram = queue_buffer_pool + save_overhead_bytes + safety_headroom
@@ -986,6 +1031,7 @@ class GeneralMandelbrotMorphImageExportDialog(BaseExportDialog):
         self.start_btn.setEnabled(False)
         self.start_btn.setText("Rendering Morph...")
         self.start_btn.setStyleSheet(self.STYLE_BUSY)
+        self.strip_check.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.on_strip_progress(0, 32)
 
@@ -1016,6 +1062,7 @@ class GeneralMandelbrotMorphImageExportDialog(BaseExportDialog):
         ))
         self.worker.error.connect(lambda err: (
             self.on_strip_progress(0, 32),
+            self.strip_check.setEnabled(True),
             self.start_btn.setEnabled(True),
             self.start_btn.setText("Start Morph Render"),
             self.start_btn.setStyleSheet(self.STYLE_DEFAULT),
@@ -1028,6 +1075,7 @@ class BaseVideoExportDialog(BaseExportDialog):
     """Shared base UI and execution harness for all video generation modes."""
     def __init__(self, viewer, title, width=760, height=640, default_prefix="fractal_video", initial_ssaa=4):
         super().__init__(viewer, title, width, height)
+        self._default_prefix = default_prefix
         self.res_combo = self.create_res_combo("1920x1080")
         self.aa_combo = self.create_aa_combo(initial_ssaa)
 
@@ -1157,19 +1205,32 @@ class BaseVideoExportDialog(BaseExportDialog):
         target_w, target_h = map(int, self.res_combo.currentText().split('x'))
         ssaa_factor = self.get_ssaa_factor()
         is_hdr = self.hdr_check.isChecked()
-        ext = ".webm" if "VP9" in self.encoder_combo.currentText() else ".mp4"
-        out_path = os.path.join(output_dir, f"{self.prefix_edit.text().strip()}_{self.res_combo.currentText()}_{ssaa_factor}xSSAA{'_HDR' if is_hdr else ''}{ext}")
 
-        self.start_btn.setEnabled(False)
-        self.start_btn.setText("Rendering Video...")
-        self.start_btn.setStyleSheet(self.STYLE_BUSY)
-        self.progress_bar.setVisible(True)
+        bytes_per_sample = 2 if is_hdr else 1
+        frame_bytes = target_w * target_h * 3 * bytes_per_sample
+        required_ram = 6 * frame_bytes + 256 * 1024 * 1024
+        if not check_ram_sufficiency(self, required_ram, "Video Export"):
+            return
 
         rate_ctrl = "crf" if "CRF" in self.rate_control_combo.currentText() else "bitrate"
         try:
             bitrate_val = int(self.bitrate_combo.currentText().replace('k', '').replace('K', '').strip())
         except ValueError:
+            bitrate_val = -1
+        if rate_ctrl == "bitrate" and bitrate_val <= 0:
+            QMessageBox.warning(self, "Invalid Bitrate", "Please enter a positive integer bitrate in kbps (e.g. 20000).")
+            return
+        if bitrate_val <= 0:
             bitrate_val = 20000
+
+        ext = ".webm" if "VP9" in self.encoder_combo.currentText() else ".mp4"
+        prefix = self.prefix_edit.text().strip() or getattr(self, '_default_prefix', 'fractal_video')
+        out_path = os.path.join(output_dir, f"{prefix}_{self.res_combo.currentText()}_{ssaa_factor}xSSAA{'_HDR' if is_hdr else ''}{ext}")
+
+        self.start_btn.setEnabled(False)
+        self.start_btn.setText("Rendering Video...")
+        self.start_btn.setStyleSheet(self.STYLE_BUSY)
+        self.progress_bar.setVisible(True)
 
         is_preview_hud = self.preview_hud_check.isChecked()
         self.worker = worker_cls(
@@ -1210,6 +1271,11 @@ class UnifiedVideoExportDialog(BaseVideoExportDialog):
     def __init__(self, viewer, waypoints=None, initial_ssaa=4, **kwargs):
         super().__init__(viewer, "Export Zoom & Pan MP4 Video", 760, 720, default_prefix="fractal_video", initial_ssaa=initial_ssaa)
         self.params = kwargs
+        if waypoints is not None and self.viewer is not None:
+            self.viewer.waypoints = [
+                (Decimal(str(wp[0])), Decimal(str(wp[1])), Decimal(str(wp[2])))
+                for wp in waypoints
+            ]
 
         self.layout.addWidget(QLabel("📍 Waypoints & Camera Path (Optional; Double-Click on Canvas to Add):"))
         self.wp_list = QListWidget()
@@ -1245,9 +1311,10 @@ class UnifiedVideoExportDialog(BaseVideoExportDialog):
 
     def calc_default_duration(self):
         try:
-            if self.viewer and hasattr(self.viewer, 'waypoints') and len(self.viewer.waypoints) >= 2:
-                return max(15, len(self.viewer.waypoints) * 8)
-            target_w = Decimal(str(self.params.get('target_w', '4.0')))
+            user_wps = self.viewer.waypoints if (self.viewer and hasattr(self.viewer, 'waypoints')) else []
+            if len(user_wps) >= 2:
+                return max(15, len(user_wps) * 8)
+            target_w = Decimal(str(user_wps[0][2])) if len(user_wps) == 1 else Decimal(str(self.params.get('target_w', '4.0')))
             default_start_w = FRACTAL_DEFAULTS.get(self.params.get('fractal_type', 0), (0, 0, Decimal("4.0")))[2]
             if target_w > Decimal("0") and default_start_w > target_w:
                 orders = max(0.0, decimal_log10(default_start_w) - decimal_log10(target_w))
@@ -1255,6 +1322,14 @@ class UnifiedVideoExportDialog(BaseVideoExportDialog):
             return 10
         except Exception:
             return 10
+
+    def _notify_waypoint_observers(self):
+        if hasattr(self.viewer, 'canvas'):
+            self.viewer.canvas.update()
+        if self.viewer and hasattr(self.viewer, 'dialogs'):
+            for dlg in self.viewer.dialogs.values():
+                if dlg is not self and dlg.isVisible() and hasattr(dlg, 'sync_waypoints_ui'):
+                    dlg.sync_waypoints_ui()
 
     def sync_waypoints_ui(self):
         self.wp_list.clear()
@@ -1268,8 +1343,7 @@ class UnifiedVideoExportDialog(BaseVideoExportDialog):
             self.viewer.waypoints = []
         self.viewer.waypoints.append((Decimal(str(cx)), Decimal(str(cy)), Decimal(str(w))))
         self.sync_waypoints_ui()
-        if hasattr(self.viewer, 'canvas'):
-            self.viewer.canvas.update()
+        self._notify_waypoint_observers()
 
     def on_add_current_view(self):
         self.add_waypoint(self.viewer.canvas.center_x, self.viewer.canvas.center_y, self.viewer.canvas.plot_width)
@@ -1281,15 +1355,13 @@ class UnifiedVideoExportDialog(BaseVideoExportDialog):
         if 0 <= row < len(self.viewer.waypoints):
             del self.viewer.waypoints[row]
             self.sync_waypoints_ui()
-            if hasattr(self.viewer, 'canvas'):
-                self.viewer.canvas.update()
+            self._notify_waypoint_observers()
 
     def on_clear_waypoints(self):
         if hasattr(self.viewer, 'waypoints'):
             self.viewer.waypoints.clear()
         self.sync_waypoints_ui()
-        if hasattr(self.viewer, 'canvas'):
-            self.viewer.canvas.update()
+        self._notify_waypoint_observers()
 
     def start_render(self):
         user_wps = getattr(self.viewer, 'waypoints', [])
@@ -1409,7 +1481,7 @@ class IterationRevealExportDialog(BaseVideoExportDialog):
 
         self.end_iter_spin = QSpinBox()
         self.end_iter_spin.setRange(1, 1000000)
-        self.end_iter_spin.setValue(1000)
+        self.end_iter_spin.setValue(max(1, min(1000000, int(max_iter))))
 
         self.sweep_curve_combo = QComboBox()
         self.sweep_curve_combo.addItems([

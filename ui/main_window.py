@@ -1,4 +1,6 @@
 from decimal import Decimal
+import json
+import os
 from PyQt5.QtCore import QEvent, QLocale, Qt, QTimer
 from PyQt5.QtGui import QDoubleValidator
 from PyQt5.QtWidgets import (
@@ -8,25 +10,27 @@ from PyQt5.QtWidgets import (
     qApp
 )
 
-from color_engine import CATEGORIZED_CMAPS
+from color_engine import CATEGORIZED_CMAPS, clear_gpu_cmap_cache
 from config import (
     BBSA_OPTIONS, BUILTIN_PRESETS, COLOR_SCHEMES,
     DEFAULT_JULIA_MANDELBROT_PARAMS, DEFAULT_JULIA_BURNING_SHIP_PARAMS,
     DEFAULT_JULIA_VIEW, DEFAULT_MAX_ITER, DYNAMIC_ITER_MODES, FRACTAL_DEFAULTS,
     FRACTAL_NAMES, GLITCH_CORRECTION_MODES, GLOBAL_MAX_ITER,
-    MAX_SYSTEM_CORES, PRECISION_OPTIONS, SCRIPT_DIR, get_active_engine_name,
-    get_real_world_scale, parse_real_world_scale
+    MAX_SYSTEM_CORES, PRECISION_OPTIONS, SCRIPT_DIR, ensure_decimal_precision,
+    get_active_engine_name, get_real_world_scale, parse_real_world_scale
 )
 from math_core.cuda_kernels import HAS_CUDA
 from math_core.engine import clear_scratch_buffer_pool
 from math_core.high_precision import clear_reference_orbit_cache
 from ui.canvas import FractalCanvas, JuliaPreviewWidget
 from ui.dialogs_export import (
+    _ACTIVE_EXPORT_WORKERS,
     GeneralMandelbrotMorphExportDialog, GeneralMandelbrotMorphImageExportDialog,
     ImageExportDialog, ImageSequenceExportDialog, IterationRevealExportDialog,
     MosaicExportDialog, UnifiedVideoExportDialog
 )
 from ui.dialogs_presets import BookmarkPresetsDialog
+from workers.base import has_active_workers
 
 
 class MandelbrotViewer(QMainWindow):
@@ -47,7 +51,7 @@ class MandelbrotViewer(QMainWindow):
         super().__init__()
         self.setWindowTitle("Apeiron GPU/CPU Fractal Explorer")
         self.last_export_dir = SCRIPT_DIR
-        self.bookmarks = [dict(p, is_builtin=True) for p in BUILTIN_PRESETS]
+        self.bookmarks = self._load_initial_bookmarks()
         self.waypoints = []
         self.dialogs = {}
 
@@ -452,6 +456,7 @@ class MandelbrotViewer(QMainWindow):
         content_layout.addWidget(sidebar)
 
         self.canvas.status_changed.connect(self.update_status_display)
+        self.canvas.recolor_completed.connect(self.update_recolor_status)
         self.canvas.hover_coord_changed.connect(self.on_canvas_hover)
         self.canvas.keyframe_recorded.connect(self.on_waypoint_recorded)
         content_layout.addWidget(self.canvas, 1, Qt.AlignCenter)
@@ -474,6 +479,24 @@ class MandelbrotViewer(QMainWindow):
             qApp.installEventFilter(self)
 
         self.canvas.render_fractal()
+
+    def _load_initial_bookmarks(self):
+        bookmarks = [dict(p, is_builtin=True) for p in BUILTIN_PRESETS]
+        user_path = os.path.join(SCRIPT_DIR, "user_bookmarks.json")
+        if os.path.exists(user_path):
+            try:
+                with open(user_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                raw_bms = data.get("bookmarks", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                if isinstance(raw_bms, list):
+                    for bm in raw_bms:
+                        if isinstance(bm, dict) and "center_x" in bm and "plot_width" in bm:
+                            entry = dict(bm)
+                            entry["is_builtin"] = False
+                            bookmarks.append(entry)
+            except Exception:
+                pass
+        return bookmarks
 
     def on_waypoint_recorded(self, cx, cy, w):
         pt = (Decimal(str(cx)), Decimal(str(cy)), Decimal(str(w)))
@@ -550,7 +573,20 @@ class MandelbrotViewer(QMainWindow):
         self.dialogs[key] = dlg
         if key in ('image_seq', 'video'):
             self.set_waypoints_overlay(True)
-            dlg.finished.connect(lambda _=None: self.set_waypoints_overlay(False))
+
+        def _on_dlg_finished(_=None, k=key, d=dlg):
+            if self.dialogs.get(k) is d:
+                self.dialogs.pop(k, None)
+            if k in ('image_seq', 'video'):
+                other_wp_open = any(
+                    ok in self.dialogs and self.dialogs[ok].isVisible()
+                    for ok in ('image_seq', 'video')
+                )
+                if not other_wp_open:
+                    self.set_waypoints_overlay(False)
+            d.deleteLater()
+
+        dlg.finished.connect(_on_dlg_finished)
         dlg.show()
 
     def open_export_dialog(self, key, dialog_cls, **kwargs):
@@ -561,7 +597,7 @@ class MandelbrotViewer(QMainWindow):
             color_scheme_id=self.canvas.color_scheme_id, precision_mode=self.canvas.precision_mode,
             fractal_type=self.canvas.fractal_type, julia_cx=float(self.canvas.julia_cx),
             julia_cy=float(self.canvas.julia_cy), bbsa_tol=self.canvas.bbsa_tol,
-            bbsa_order=self.canvas.bbsa_order,
+            bbsa_order=self.canvas.bbsa_order, bbsa_accuracy=self.canvas.bbsa_accuracy,
             glitch_mode=self.canvas.glitch_mode, dynamic_iter_mode=self.canvas.dynamic_iter_mode,
             gen_n=self.canvas.gen_n, gen_kr=self.canvas.gen_kr, gen_ki=self.canvas.gen_ki,
             compute_device=self.canvas.compute_device, cpu_threads=self.canvas.cpu_threads,
@@ -665,22 +701,35 @@ class MandelbrotViewer(QMainWindow):
             self.julia_preview.update_preview(
                 cx_dec, cy_dec, self.canvas.cmap_name, self.canvas.color_scheme_id, self.canvas.fractal_type,
                 compute_device=self.canvas.compute_device, cpu_threads=self.canvas.cpu_threads,
-                color_density=self.canvas.color_density, color_contrast=self.canvas.color_contrast
+                color_density=self.canvas.color_density, color_contrast=self.canvas.color_contrast,
+                palette_offset=self.canvas.palette_offset
             )
 
     def on_jump_to_julia(self, jx_dec, jy_dec):
-        self.toggle_julia_preview()
+        clear_reference_orbit_cache()
+        if not _ACTIVE_EXPORT_WORKERS and not has_active_workers():
+            clear_scratch_buffer_pool()
+        self.julia_preview.setVisible(False)
+        self.preview_toggle_btn.setStyleSheet(self.STYLE_HUD_OFF)
+        self.preview_toggle_btn.setEnabled(False)
         self.canvas.fractal_type = 3 if self.canvas.fractal_type == 1 else 2
-        self.canvas.julia_cx, self.canvas.julia_cy = jx_dec, jy_dec
+        self.canvas.julia_cx, self.canvas.julia_cy = Decimal(str(jx_dec)), Decimal(str(jy_dec))
         self.julia_cx_spin.blockSignals(True)
         self.julia_cy_spin.blockSignals(True)
-        self.julia_cx_spin.setValue(float(jx_dec))
-        self.julia_cy_spin.setValue(float(jy_dec))
+        self.julia_cx_spin.setValue(float(self.canvas.julia_cx))
+        self.julia_cy_spin.setValue(float(self.canvas.julia_cy))
         self.julia_cx_spin.blockSignals(False)
         self.julia_cy_spin.blockSignals(False)
-        self.canvas.center_x, self.canvas.center_y, self.canvas.plot_width = FRACTAL_DEFAULTS[self.canvas.fractal_type]
+        def_cx, def_cy, def_w = FRACTAL_DEFAULTS[self.canvas.fractal_type]
+        self.canvas.center_x = Decimal(str(def_cx))
+        self.canvas.center_y = Decimal(str(def_cy))
+        self.canvas.plot_width = Decimal(str(def_w))
+        self.fractal_combo.blockSignals(True)
         self.fractal_combo.setCurrentIndex(self.canvas.fractal_type)
+        self.fractal_combo.blockSignals(False)
         self.update_dynamic_control_visibility(self.canvas.fractal_type)
+        self.update_window_width()
+        self.update_bbsa_combo_items(self.canvas.plot_width, trigger_render=False)
         self.canvas.render_fractal()
 
     def set_viewport_defaults(self, ft):
@@ -689,6 +738,11 @@ class MandelbrotViewer(QMainWindow):
         self.canvas.center_x = Decimal(str(def_cx))
         self.canvas.center_y = Decimal(str(def_cy))
         self.canvas.plot_width = Decimal(str(def_w))
+
+        self.preview_toggle_btn.setEnabled(ft in (0, 1))
+        if ft not in (0, 1) and self.julia_preview.isVisible():
+            self.julia_preview.setVisible(False)
+            self.preview_toggle_btn.setStyleSheet(self.STYLE_HUD_OFF)
 
         if ft in (2, 3):
             jx, jy = DEFAULT_JULIA_MANDELBROT_PARAMS if ft == 2 else DEFAULT_JULIA_BURNING_SHIP_PARAMS
@@ -704,15 +758,22 @@ class MandelbrotViewer(QMainWindow):
             self.canvas.gen_n = 3
             self.canvas.gen_kr = 0.25
             self.canvas.gen_ki = 1.0
-            self.gen_n_spin.setValue(3)
-            self.gen_kr_spin.setValue(0.25)
-            self.gen_ki_spin.setValue(1.0)
+            for spin in (self.gen_n_spin, self.gen_kr_spin, self.gen_ki_spin):
+                spin.blockSignals(True)
+            try:
+                self.gen_n_spin.setValue(3)
+                self.gen_kr_spin.setValue(0.25)
+                self.gen_ki_spin.setValue(1.0)
+            finally:
+                for spin in (self.gen_n_spin, self.gen_kr_spin, self.gen_ki_spin):
+                    spin.blockSignals(False)
 
         self.cx_edit.setText(str(self.canvas.center_x))
         self.cx_edit.setCursorPosition(0)
         self.cy_edit.setText(str(self.canvas.center_y))
         self.cy_edit.setCursorPosition(0)
         self.w_edit.setText(str(self.canvas.plot_width))
+        self.w_edit.setCursorPosition(0)
         self.scale_edit.setText(get_real_world_scale(self.canvas.plot_width))
         self.scale_edit.setCursorPosition(0)
 
@@ -721,12 +782,15 @@ class MandelbrotViewer(QMainWindow):
         self.fractal_combo.blockSignals(False)
 
         self.update_dynamic_control_visibility(ft)
+        self.update_window_width()
+        self.update_bbsa_combo_items(self.canvas.plot_width, trigger_render=False)
         self.canvas.render_fractal()
 
     def on_fractal_type_change(self, index):
         if self.canvas.fractal_type != index:
             clear_reference_orbit_cache()
-            clear_scratch_buffer_pool()
+            if not _ACTIVE_EXPORT_WORKERS and not has_active_workers():
+                clear_scratch_buffer_pool()
             self.set_viewport_defaults(index)
 
     def get_zoom_factor(self):
@@ -783,6 +847,7 @@ class MandelbrotViewer(QMainWindow):
 
     def on_zoom_in_clicked(self):
         factor = self.get_zoom_factor()
+        ensure_decimal_precision(self.canvas.plot_width)
         new_w = max(self.canvas.min_plot_width, self.canvas.plot_width / factor)
         if new_w != self.canvas.plot_width:
             self.canvas.plot_width = new_w
@@ -790,8 +855,11 @@ class MandelbrotViewer(QMainWindow):
 
     def on_zoom_out_clicked(self):
         factor = self.get_zoom_factor()
-        self.canvas.plot_width = self.canvas.plot_width * factor
-        self.canvas.render_fractal()
+        ensure_decimal_precision(self.canvas.plot_width)
+        new_w = min(Decimal("1e12"), self.canvas.plot_width * factor)
+        if new_w != self.canvas.plot_width:
+            self.canvas.plot_width = new_w
+            self.canvas.render_fractal()
 
     def _set_combo_safe(self, combo, text):
         if text is None:
@@ -858,6 +926,7 @@ class MandelbrotViewer(QMainWindow):
 
     def select_colormap_in_ui(self, cmap_name):
         """Finds the category containing cmap_name and updates the sidebar selection."""
+        cmap_name = str(cmap_name or "inferno").strip() or "inferno"
         current_cat = self.category_combo.currentText()
         target_cat = None
         matched_name = cmap_name
@@ -888,11 +957,9 @@ class MandelbrotViewer(QMainWindow):
                 if target_cat:
                     break
 
-        # 5. If still not found, add to matplotlib or Popular so it is always present
+        # 5. If still not found, fall back to Popular without mutating global catalog
         if not target_cat:
-            target_cat = "matplotlib" if "matplotlib" in CATEGORIZED_CMAPS else "★ Popular / Recommended"
-            if matched_name not in CATEGORIZED_CMAPS[target_cat]:
-                CATEGORIZED_CMAPS[target_cat].append(matched_name)
+            target_cat = "★ Popular / Recommended" if "★ Popular / Recommended" in CATEGORIZED_CMAPS else next(iter(CATEGORIZED_CMAPS.keys()))
 
         # Clear search filter so the target colormap is always visible
         self.cmap_search.blockSignals(True)
@@ -906,7 +973,10 @@ class MandelbrotViewer(QMainWindow):
         self.category_combo.blockSignals(True)
         self._set_combo_safe(self.category_combo, target_cat)
         self.category_combo.blockSignals(False)
-        self.populate_cmap_list(CATEGORIZED_CMAPS.get(target_cat, []), select_name=matched_name)
+        cmaps_to_show = list(CATEGORIZED_CMAPS.get(target_cat, []))
+        if matched_name not in cmaps_to_show:
+            cmaps_to_show.append(matched_name)
+        self.populate_cmap_list(cmaps_to_show, select_name=matched_name)
 
     def populate_cmap_list(self, cmaps, select_name=None):
         self.cmap_list.blockSignals(True)
@@ -952,13 +1022,22 @@ class MandelbrotViewer(QMainWindow):
         self.phase_spin.blockSignals(True)
         self.phase_spin.setValue(new_val)
         self.phase_spin.blockSignals(False)
-        self.canvas.set_palette_offset(new_val)
+        self.canvas.set_palette_offset(new_val, from_palette_timer=True)
 
     def toggle_palette_playback(self):
         if self.palette_timer.isActive():
             self.palette_timer.stop()
+            if self.canvas.ssaa_factor > 1:
+                self.canvas.render_fractal()
         else:
             self.palette_timer.start(16)
+
+    def _should_ignore_hotkey(self, obj, event):
+        if event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
+            return True
+        focus_widget = qApp.focusWidget() or self.focusWidget()
+        blocked_types = (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QListWidget, QComboBox)
+        return isinstance(obj, blocked_types) or isinstance(focus_widget, blocked_types)
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.KeyPress:
@@ -968,11 +1047,7 @@ class MandelbrotViewer(QMainWindow):
             if qApp.activeModalWidget() is not None:
                 return super().eventFilter(obj, event)
 
-            focus_widget = qApp.focusWidget() or self.focusWidget()
-            is_text_input = isinstance(obj, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)) or \
-                            isinstance(focus_widget, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox))
-            
-            if is_text_input:
+            if self._should_ignore_hotkey(obj, event):
                 return super().eventFilter(obj, event)
 
             if event.key() == Qt.Key_Space:
@@ -1001,8 +1076,7 @@ class MandelbrotViewer(QMainWindow):
             super().keyPressEvent(event)
             return
 
-        focus_widget = qApp.focusWidget() or self.focusWidget()
-        if isinstance(focus_widget, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
+        if self._should_ignore_hotkey(None, event):
             super().keyPressEvent(event)
             return
 
@@ -1025,7 +1099,20 @@ class MandelbrotViewer(QMainWindow):
             self.canvas.center_y = Decimal(self.cy_edit.text().strip())
 
             if getattr(self, 'last_width_source', 'width') == 'scale' or self.scale_edit.hasFocus():
-                w = parse_real_world_scale(self.scale_edit.text().strip())
+                scale_text = self.scale_edit.text().strip()
+                w_from_edit = None
+                try:
+                    w_cand = Decimal(self.w_edit.text().strip())
+                    if w_cand > Decimal(0) and get_real_world_scale(w_cand) == scale_text:
+                        w_from_edit = w_cand
+                except Exception:
+                    pass
+                if w_from_edit is not None:
+                    w = w_from_edit
+                elif self.canvas.plot_width > Decimal(0) and get_real_world_scale(self.canvas.plot_width) == scale_text:
+                    w = self.canvas.plot_width
+                else:
+                    w = parse_real_world_scale(scale_text)
             else:
                 w = Decimal(self.w_edit.text().strip())
 
@@ -1065,43 +1152,57 @@ class MandelbrotViewer(QMainWindow):
     def apply_state_dict(self, s):
         try:
             clear_reference_orbit_cache()
-            clear_scratch_buffer_pool()
+            if not _ACTIVE_EXPORT_WORKERS and not has_active_workers():
+                clear_scratch_buffer_pool()
             # 1. Fractal Type
             raw_ft = s.get("fractal_type", s.get("fractal", 0))
-            if isinstance(raw_ft, int):
-                ft = raw_ft
-            elif str(raw_ft).isdigit():
-                ft = int(raw_ft)
-            elif raw_ft in FRACTAL_NAMES:
-                ft = FRACTAL_NAMES.index(raw_ft)
-            else:
+            if isinstance(raw_ft, bool):
                 ft = 0
-                for idx, fname in enumerate(FRACTAL_NAMES):
-                    if fname.lower() == str(raw_ft).strip().lower():
-                        ft = idx
-                        break
+            elif isinstance(raw_ft, int):
+                ft = raw_ft
+            else:
+                try:
+                    ft = int(str(raw_ft).strip())
+                except (ValueError, TypeError):
+                    if raw_ft in FRACTAL_NAMES:
+                        ft = FRACTAL_NAMES.index(raw_ft)
+                    else:
+                        ft = 0
+                        for idx, fname in enumerate(FRACTAL_NAMES):
+                            if fname.lower() == str(raw_ft).strip().lower():
+                                ft = idx
+                                break
             self.canvas.fractal_type = max(0, min(ft, len(FRACTAL_NAMES) - 1))
 
             # 2. Viewport Coordinates & Max Iterations
             self.canvas.center_x = Decimal(str(s.get("center_x", s.get("cx", "-0.65"))))
             self.canvas.center_y = Decimal(str(s.get("center_y", s.get("cy", "0.0"))))
-            self.canvas.plot_width = Decimal(str(s.get("plot_width", s.get("width", "4.0"))))
-            self.canvas.max_iter = int(s.get("max_iter", s.get("iterations", DEFAULT_MAX_ITER)))
+            parsed_w = Decimal(str(s.get("plot_width", s.get("width", "4.0"))))
+            if parsed_w <= Decimal("0"):
+                parsed_w = Decimal("4.0")
+            self.canvas.plot_width = parsed_w
+            self.canvas.max_iter = max(10, int(s.get("max_iter", s.get("iterations", DEFAULT_MAX_ITER))))
 
             # 3. Color Scheme
             raw_scheme = s.get("color_scheme_id", s.get("color_scheme", s.get("scheme", 0)))
-            if isinstance(raw_scheme, int):
-                scheme_id = raw_scheme
-            elif str(raw_scheme).isdigit():
-                scheme_id = int(raw_scheme)
-            elif raw_scheme in COLOR_SCHEMES:
-                scheme_id = COLOR_SCHEMES[raw_scheme]
-            else:
+            if isinstance(raw_scheme, bool):
                 scheme_id = 0
-                for name, cid in COLOR_SCHEMES.items():
-                    if name.lower() == str(raw_scheme).strip().lower():
-                        scheme_id = cid
-                        break
+            elif isinstance(raw_scheme, int):
+                scheme_id = raw_scheme
+            else:
+                try:
+                    scheme_id = int(str(raw_scheme).strip())
+                except (ValueError, TypeError):
+                    if raw_scheme in COLOR_SCHEMES:
+                        scheme_id = COLOR_SCHEMES[raw_scheme]
+                    else:
+                        scheme_id = 0
+                        for name, cid in COLOR_SCHEMES.items():
+                            if name.lower() == str(raw_scheme).strip().lower():
+                                scheme_id = cid
+                                break
+            if scheme_id not in COLOR_SCHEMES.values():
+                scheme_id = 0
             self.canvas.color_scheme_id = scheme_id
 
             # 4. Color tuning params
@@ -1260,9 +1361,12 @@ class MandelbrotViewer(QMainWindow):
                     self._set_combo_safe(self.canvas_size_combo, size_str)
                     try:
                         w, h = map(int, size_str.split('x'))
-                        self.canvas.setFixedSize(w, h)
+                        if w >= 64 and h >= 64:
+                            self.canvas.setFixedSize(w, h)
                     except Exception:
                         pass
+
+                self.canvas.plot_width = max(self.canvas.min_plot_width, self.canvas.plot_width)
 
                 if "click_zoom_factor" in s or "zoom_factor" in s:
                     zf = str(s.get("click_zoom_factor", s.get("zoom_factor", "5")))
@@ -1279,6 +1383,7 @@ class MandelbrotViewer(QMainWindow):
                 self.cy_edit.setText(str(self.canvas.center_y))
                 self.cy_edit.setCursorPosition(0)
                 self.w_edit.setText(str(self.canvas.plot_width))
+                self.w_edit.setCursorPosition(0)
                 self.scale_edit.setText(get_real_world_scale(self.canvas.plot_width))
                 self.scale_edit.setCursorPosition(0)
             finally:
@@ -1297,7 +1402,8 @@ class MandelbrotViewer(QMainWindow):
             self.update_dynamic_control_visibility(self.canvas.fractal_type)
             self.update_window_width()
 
-            self.waypoints = [(Decimal(str(k["center_x"])), Decimal(str(k["center_y"])), Decimal(str(k["plot_width"]))) for k in s.get("keyframes", s.get("waypoints", []))]
+            raw_kfs = s.get("keyframes", s.get("waypoints", [])) or []
+            self.waypoints = [(Decimal(str(k["center_x"])), Decimal(str(k["center_y"])), Decimal(str(k["plot_width"]))) for k in raw_kfs if isinstance(k, dict) and "center_x" in k and "center_y" in k and "plot_width" in k]
             self.set_waypoints_overlay(len(self.waypoints) > 0)
 
             for dlg in self.dialogs.values():
@@ -1316,7 +1422,21 @@ class MandelbrotViewer(QMainWindow):
                             'color_scheme_id': self.canvas.color_scheme_id,
                             'glitch_mode': self.canvas.glitch_mode,
                             'dynamic_iter_mode': self.canvas.dynamic_iter_mode,
-                            'bbsa_accuracy': self.canvas.bbsa_accuracy
+                            'bbsa_accuracy': self.canvas.bbsa_accuracy,
+                            'bbsa_order': self.canvas.bbsa_order,
+                            'bbsa_tol': self.canvas.bbsa_tol,
+                            'ssaa_factor': self.canvas.ssaa_factor,
+                            'edge_threshold': self.canvas.edge_threshold,
+                            'julia_cx': float(self.canvas.julia_cx),
+                            'julia_cy': float(self.canvas.julia_cy),
+                            'gen_n': self.canvas.gen_n,
+                            'gen_kr': self.canvas.gen_kr,
+                            'gen_ki': self.canvas.gen_ki,
+                            'compute_device': self.canvas.compute_device,
+                            'cpu_threads': self.canvas.cpu_threads,
+                            'palette_offset': self.canvas.palette_offset,
+                            'color_density': self.canvas.color_density,
+                            'color_contrast': self.canvas.color_contrast,
                         })
                         if hasattr(dlg, 'status_lbl') and dlg.status_lbl:
                             dlg.status_lbl.setText(f"Target Width: {Decimal(str(self.canvas.plot_width)):.3e}")
@@ -1325,22 +1445,11 @@ class MandelbrotViewer(QMainWindow):
             if preset_name:
                 self.setWindowTitle(f"Apeiron - {preset_name}")
 
-            clear_reference_orbit_cache()
-            clear_scratch_buffer_pool()
             self.canvas.render_fractal()
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to restore state:\n{e}")
 
-    def update_status_display(self, cx, cy, width, rtime, eff_iter):
-        self.update_bbsa_combo_items(width, trigger_render=False)
-        self.cx_edit.setText(str(cx))
-        self.cx_edit.setCursorPosition(0)
-        self.cy_edit.setText(str(cy))
-        self.cy_edit.setCursorPosition(0)
-        self.w_edit.setText(str(width))
-        self.scale_edit.setText(get_real_world_scale(width))
-        self.scale_edit.setCursorPosition(0)
-        self.last_width_source = 'width'
+    def _format_status_message(self, cx, cy, width, rtime, eff_iter):
         try:
             w_str = f"{Decimal(str(width)):.3e}"
             cx_s = f"{Decimal(str(cx)):.6f}"
@@ -1353,17 +1462,37 @@ class MandelbrotViewer(QMainWindow):
         title_str = FRACTAL_NAMES[self.canvas.fractal_type]
         dev_tag = f"Device: {self.canvas.compute_device}" + (f" ({self.canvas.cpu_threads}T)" if self.canvas.compute_device == "CPU" else "")
         engine_tag = f"Engine: {get_active_engine_name(width, self.canvas.precision_mode)}"
-        
         fps = 1000.0 / rtime if rtime > 0 else 0.0
-        
         iter_info = f"Iter: {eff_iter}" if self.canvas.dynamic_iter_mode == "Off" else f"Iter: {self.canvas.max_iter} -> {eff_iter}"
-        self.status.showMessage(
+        return (
             f"[{title_str}] | {dev_tag} | {engine_tag} | Center: ({cx_s}, {cy_s}) | Width: {w_str} | "
             f"Scale: {get_real_world_scale(width)} | {iter_info} | Render: {rtime:.2f} ms ({fps:.2f} FPS)"
         )
 
+    def update_recolor_status(self, rtime, eff_iter):
+        self.status.showMessage(
+            self._format_status_message(
+                self.canvas.center_x, self.canvas.center_y, self.canvas.plot_width, rtime, eff_iter
+            )
+        )
+
+    def update_status_display(self, cx, cy, width, rtime, eff_iter):
+        self.update_bbsa_combo_items(width, trigger_render=False)
+        self.cx_edit.setText(str(cx))
+        self.cx_edit.setCursorPosition(0)
+        self.cy_edit.setText(str(cy))
+        self.cy_edit.setCursorPosition(0)
+        self.w_edit.setText(str(width))
+        self.w_edit.setCursorPosition(0)
+        self.scale_edit.setText(get_real_world_scale(width))
+        self.scale_edit.setCursorPosition(0)
+        self.last_width_source = 'width'
+        self.status.showMessage(self._format_status_message(cx, cy, width, rtime, eff_iter))
+
     def closeEvent(self, event):
         """Cleanly cancels active export workers and releases GPU scratch buffers before exit."""
+        if hasattr(self, 'palette_timer') and self.palette_timer.isActive():
+            self.palette_timer.stop()
         if hasattr(self, 'dialogs'):
             for dlg in list(self.dialogs.values()):
                 try:
@@ -1376,5 +1505,7 @@ class MandelbrotViewer(QMainWindow):
                 except Exception:
                     pass
         clear_reference_orbit_cache()
-        clear_scratch_buffer_pool()
+        if not _ACTIVE_EXPORT_WORKERS and not has_active_workers():
+            clear_scratch_buffer_pool()
+            clear_gpu_cmap_cache()
         event.accept()

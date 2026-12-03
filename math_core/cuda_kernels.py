@@ -95,11 +95,154 @@ def c_mul(ar, ai, br, bi):
 
 @cuda.jit(device=True, inline=True)
 def pow2_f64(e):
-    if e >= 1023:
+    if e >= 1024:
         return 1.7976931348623157e+308
-    elif e <= -1022:
+    elif e < -1074:
         return 0.0
     return math.ldexp(1.0, int(e))
+
+
+@cuda.jit(device=True, inline=True)
+def smooth_escape_iter(k, mag2, inv_ln_n):
+    if not math.isfinite(mag2):
+        return np.float32(k)
+    log_mag = math.log(mag2)
+    if not math.isfinite(log_mag) or log_mag <= 1.0:
+        return np.float32(k)
+    val = np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln_n)
+    if not math.isfinite(val):
+        return np.float32(k)
+    return np.float32(0.0) if val < 0.0 else val
+
+
+@cuda.jit(device=True, inline=True)
+def diffabs_floatexp(r, dz, eff_exp):
+    if r == 0.0:
+        return math.fabs(dz)
+    s_sign = 1.0 if r > 0.0 else -1.0
+    if dz * s_sign >= 0.0:
+        return math.fabs(dz)
+    if eff_exp >= -1020:
+        scale = pow2_f64(eff_exp)
+        if (r + dz * scale) * s_sign >= 0.0:
+            return s_sign * dz
+        return -s_sign * (2.0 * r * pow2_f64(-eff_exp) + dz)
+    if math.fabs(r) >= 1e-300:
+        return s_sign * dz
+    shift_up = -eff_exp
+    r_scaled = r
+    while shift_up > 1000:
+        r_scaled *= pow2_f64(1000)
+        shift_up -= 1000
+        if not math.isfinite(r_scaled) or math.fabs(r_scaled) > 1e100:
+            return s_sign * dz
+    r_scaled *= pow2_f64(shift_up)
+    if (r_scaled + dz) * s_sign >= 0.0:
+        return s_sign * dz
+    return -s_sign * (2.0 * r_scaled + dz)
+
+
+@cuda.jit(device=True, inline=True)
+def floatexp_norm_add_dc(lx, ly, z_exp, dcx_add, dcy_add):
+    mag = max(abs(lx), abs(ly))
+    if not math.isfinite(mag):
+        return 0.0, 0.0, z_exp, 1
+    while mag > 65536.0 and math.isfinite(mag):
+        lx *= 1.52587890625e-05
+        ly *= 1.52587890625e-05
+        z_exp += 16
+        mag = max(abs(lx), abs(ly))
+    while mag < 1.52587890625e-05 and mag > 0.0 and math.isfinite(mag):
+        lx *= 65536.0
+        ly *= 65536.0
+        z_exp -= 16
+        mag = max(abs(lx), abs(ly))
+
+    if dcx_add != 0.0 or dcy_add != 0.0:
+        if (lx == 0.0 and ly == 0.0) or z_exp < -1020:
+            dzx = dcx_add
+            dzy = dcy_add
+            z_exp = 0
+        elif z_exp <= 1020:
+            scale_c = pow2_f64(-z_exp)
+            dzx = lx + dcx_add * scale_c
+            dzy = ly + dcy_add * scale_c
+        else:
+            dzx = lx
+            dzy = ly
+    else:
+        dzx = lx
+        dzy = ly
+
+    mag = max(abs(dzx), abs(dzy))
+    if not math.isfinite(mag):
+        return 0.0, 0.0, z_exp, 1
+    while mag > 65536.0 and math.isfinite(mag):
+        dzx *= 1.52587890625e-05
+        dzy *= 1.52587890625e-05
+        z_exp += 16
+        mag = max(abs(dzx), abs(dzy))
+    while mag < 1.52587890625e-05 and mag > 0.0 and math.isfinite(mag):
+        dzx *= 65536.0
+        dzy *= 65536.0
+        z_exp -= 16
+        mag = max(abs(dzx), abs(dzy))
+
+    return dzx, dzy, z_exp, 0
+
+
+@cuda.jit(device=True, inline=True)
+def floatexp_bla_step(dzx, dzy, z_exp, a_r, a_i, b_r, b_i, dc_param_x, dc_param_y):
+    new_lx = cuda.fma(a_r, dzx, -a_i * dzy)
+    new_ly = cuda.fma(a_r, dzy, a_i * dzx)
+    mag = max(abs(new_lx), abs(new_ly))
+    if not math.isfinite(mag):
+        return 0.0, 0.0, z_exp, 1
+    while mag > 65536.0 and math.isfinite(mag):
+        new_lx *= 1.52587890625e-05
+        new_ly *= 1.52587890625e-05
+        z_exp += 16
+        mag = max(abs(new_lx), abs(new_ly))
+    while mag < 1.52587890625e-05 and mag > 0.0 and math.isfinite(mag):
+        new_lx *= 65536.0
+        new_ly *= 65536.0
+        z_exp -= 16
+        mag = max(abs(new_lx), abs(new_ly))
+
+    bx = cuda.fma(b_r, dc_param_x, -b_i * dc_param_y)
+    by = cuda.fma(b_r, dc_param_y, b_i * dc_param_x)
+    if bx != 0.0 or by != 0.0:
+        if (new_lx == 0.0 and new_ly == 0.0) or z_exp < -700:
+            scale_lx = pow2_f64(z_exp) if z_exp >= -1074 else 0.0
+            dzx = new_lx * scale_lx + bx
+            dzy = new_ly * scale_lx + by
+            z_exp = 0
+        elif z_exp <= 1020:
+            scale_c = pow2_f64(-z_exp)
+            dzx = new_lx + bx * scale_c
+            dzy = new_ly + by * scale_c
+        else:
+            dzx = new_lx
+            dzy = new_ly
+    else:
+        dzx = new_lx
+        dzy = new_ly
+
+    mag = max(abs(dzx), abs(dzy))
+    if not math.isfinite(mag):
+        return 0.0, 0.0, z_exp, 1
+    while mag > 65536.0 and math.isfinite(mag):
+        dzx *= 1.52587890625e-05
+        dzy *= 1.52587890625e-05
+        z_exp += 16
+        mag = max(abs(dzx), abs(dzy))
+    while mag < 1.52587890625e-05 and mag > 0.0 and math.isfinite(mag):
+        dzx *= 65536.0
+        dzy *= 65536.0
+        z_exp -= 16
+        mag = max(abs(dzx), abs(dzy))
+
+    return dzx, dzy, z_exp, 0
 
 @cuda.jit(device=True, inline=True)
 def check_glitch_cancellation_floatexp(rx, ry, dzx, dzy, eff_exp):
@@ -155,9 +298,13 @@ def eval_bbsa_8(dc_r, dc_i, a_r, a_i, b_r, b_i, c_r, c_i, d_r, d_i,
 
 @cuda.jit(device=True, inline=True)
 def sample_lut_lerp(lut, norm):
-    n = 0.0 if norm < 0.0 else (1.0 if norm > 1.0 else norm)
+    n = norm if (0.0 <= norm <= 1.0) else (1.0 if norm > 1.0 else 0.0)
     pos = n * 2047.0
     i0 = int(pos)
+    if i0 < 0:
+        i0 = 0
+    elif i0 > 2047:
+        i0 = 2047
     i1 = 2047 if i0 >= 2047 else (i0 + 1)
     frac = pos - float(i0)
     inv_frac = 1.0 - frac
@@ -184,15 +331,20 @@ def compute_palette_norm(s, scheme_id, palette_offset=0.0, color_density=1.0, co
         tri = 1.0 - math.fabs((phase + 2.0 if phase < 0.0 else phase) - 1.0)
         k = 4.0 * cont
         tanh_denom = math.tanh(0.5 * k)
-        scale = (0.5 / tanh_denom) if math.fabs(tanh_denom) > 1e-7 else 0.5186574
-        return 0.5 + math.tanh((tri - 0.5) * k) * scale
+        if math.fabs(tanh_denom) <= 1e-7:
+            return tri
+        return 0.5 + math.tanh((tri - 0.5) * k) * (0.5 / tanh_denom)
     elif scheme_id == 3:
         phase = (math.sqrt(s) * (0.125 * dens) + palette_offset * 2.0) % 2.0
         tri = 1.0 - math.fabs((phase + 2.0 if phase < 0.0 else phase) - 1.0)
         k = 3.0 * cont
+        if k > 50.0:
+            exp_neg_k = math.exp(-k)
+            return (math.exp(k * (tri - 1.0)) - exp_neg_k) / (1.0 - exp_neg_k)
         exp_denom = math.exp(k) - 1.0
-        scale = (1.0 / exp_denom) if math.fabs(exp_denom) > 1e-7 else 0.0523957
-        return (math.exp(k * tri) - 1.0) * scale
+        if math.fabs(exp_denom) <= 1e-7:
+            return tri
+        return (math.exp(k * tri) - 1.0) / exp_denom
     elif scheme_id == 4:
         phase = (math.sqrt(s) * (0.5 * dens) + palette_offset * 2.0) % 2.0
         tri = 1.0 - math.fabs((phase + 2.0 if phase < 0.0 else phase) - 1.0)
@@ -225,7 +377,8 @@ def compute_palette_norm(s, scheme_id, palette_offset=0.0, color_density=1.0, co
         t2 = tri * tri
         return t2 * tri * (tri * (tri * 6.0 - 15.0) + 10.0)
     elif scheme_id == 9:
-        angle = s * (0.04 * dens) + (s * s) * (0.00008 * dens * cont) + palette_offset * 6.28318530718
+        sf = float(s)
+        angle = sf * (0.04 * dens) + (sf * sf) * (0.00008 * dens * cont) + palette_offset * 6.28318530718
         return 0.5 + 0.5 * math.sin(angle)
     elif scheme_id == 10:
         raw = (1.0 - math.exp(-0.06 * cont * math.sqrt(s * dens)) + palette_offset) % 1.0
@@ -266,7 +419,7 @@ def compute_fp64_sample(x, y, max_iter, fractal_type, julia_cx, julia_cy, gen_n,
         x_m_fourth = x - 0.25
         y2 = y * y
         q = x_m_fourth * x_m_fourth + y2
-        if (q * (q + x_m_fourth) <= 0.25 * y2) or ((x + 1.0) * (x + 1.0) + y2 <= 0.0625):
+        if (q * (q + x_m_fourth) < 0.25 * y2 - 1e-13) or ((x + 1.0) * (x + 1.0) + y2 < 0.0625 - 1e-13):
             return -1.0
 
     if fractal_type in (0, 2):
@@ -276,8 +429,7 @@ def compute_fp64_sample(x, y, max_iter, fractal_type, julia_cx, julia_cy, gen_n,
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)
+                return smooth_escape_iter(k, mag2, INV_LN2_F32)
             zy = 2.0 * zx * zy + cy
             zx = zx2 - zy2 + cx
         return -1.0
@@ -289,8 +441,7 @@ def compute_fp64_sample(x, y, max_iter, fractal_type, julia_cx, julia_cy, gen_n,
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)
+                return smooth_escape_iter(k, mag2, INV_LN2_F32)
             zy = 2.0 * math.fabs(zx) * math.fabs(zy) - cy
             zx = zx2 - zy2 + cx
         return -1.0
@@ -303,8 +454,7 @@ def compute_fp64_sample(x, y, max_iter, fractal_type, julia_cx, julia_cy, gen_n,
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln_n) if log_mag > 1.0 else np.float32(k)
+                return smooth_escape_iter(k, mag2, inv_ln_n)
             zn_r, zn_i = zx, zy
             for _ in range(gen_n - 1):
                 zn_r, zn_i = zn_r * zx - zn_i * zy, zn_r * zy + zn_i * zx
@@ -324,7 +474,7 @@ def compute_dd_sample(cx_hi, cx_lo, cy_hi, cy_lo, max_iter, fractal_type,
         x_m_fourth = cx_hi - 0.25
         y2 = cy_hi * cy_hi
         q = x_m_fourth * x_m_fourth + y2
-        if (q * (q + x_m_fourth) <= 0.25 * y2) or ((cx_hi + 1.0) * (cx_hi + 1.0) + y2 <= 0.0625):
+        if (q * (q + x_m_fourth) < 0.25 * y2 - 1e-12) or ((cx_hi + 1.0) * (cx_hi + 1.0) + y2 < 0.0625 - 1e-12):
             return -1.0
 
     if fractal_type in (0, 2):
@@ -340,8 +490,7 @@ def compute_dd_sample(cx_hi, cx_lo, cy_hi, cy_lo, max_iter, fractal_type,
             zy2_hi, zy2_lo = dd_sqr(zy_hi, zy_lo)
             mag2_hi = zx2_hi + zy2_hi
             if mag2_hi > 65536.0:
-                log_mag = math.log(mag2_hi)
-                return np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)
+                return smooth_escape_iter(k, mag2_hi, INV_LN2_F32)
 
             sub_h, sub_l = dd_sub(zx2_hi, zx2_lo, zy2_hi, zy2_lo)
             zxy_hi, zxy_lo = dd_mul(zx_hi, zx_lo, zy_hi, zy_lo)
@@ -362,8 +511,7 @@ def compute_dd_sample(cx_hi, cx_lo, cy_hi, cy_lo, max_iter, fractal_type,
             zy2_hi, zy2_lo = dd_sqr(zy_hi, zy_lo)
             mag2_hi = zx2_hi + zy2_hi
             if mag2_hi > 65536.0:
-                log_mag = math.log(mag2_hi)
-                return np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)
+                return smooth_escape_iter(k, mag2_hi, INV_LN2_F32)
 
             sub_h, sub_l = dd_sub(zx2_hi, zx2_lo, zy2_hi, zy2_lo)
             ax_hi, ax_lo = dd_abs(zx_hi, zx_lo)
@@ -383,8 +531,7 @@ def compute_dd_sample(cx_hi, cx_lo, cy_hi, cy_lo, max_iter, fractal_type,
             zy2_hi, zy2_lo = dd_sqr(zy_hi, zy_lo)
             mag2_hi = zx2_hi + zy2_hi
             if mag2_hi > 65536.0:
-                log_mag = math.log(mag2_hi)
-                return np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln_n) if log_mag > 1.0 else np.float32(k)
+                return smooth_escape_iter(k, mag2_hi, inv_ln_n)
 
             cur_r_h, cur_r_l = zx_hi, zx_lo
             cur_i_h, cur_i_l = zy_hi, zy_lo
@@ -463,11 +610,10 @@ def compute_perturbation_sample(ref_re, ref_im, ref_len, max_iter,
             rx, ry = ref_re[k], ref_im[k]
             zx, zy = rx + dzx, ry + dzy
             mag2 = zx * zx + zy * zy
+            if not math.isfinite(mag2):
+                return np.float32(k), 1
             if mag2 > 65536.0:
-                if strict_glitch > 0 and k > 15 and (rx * rx + ry * ry) < 4.0:
-                    is_glitch = 1
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
 
             if strict_glitch > 0 and k > 15:
                 r_mag2 = rx * rx + ry * ry
@@ -484,11 +630,10 @@ def compute_perturbation_sample(ref_re, ref_im, ref_len, max_iter,
             rx, ry = ref_re[k], ref_im[k]
             zx, zy = rx + dzx, ry + dzy
             mag2 = zx * zx + zy * zy
+            if not math.isfinite(mag2):
+                return np.float32(k), 1
             if mag2 > 65536.0:
-                if strict_glitch > 0 and k > 15 and (rx * rx + ry * ry) < 4.0:
-                    is_glitch = 1
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
 
             if strict_glitch > 0 and k > 15:
                 r_mag2 = rx * rx + ry * ry
@@ -510,11 +655,10 @@ def compute_perturbation_sample(ref_re, ref_im, ref_len, max_iter,
             rx, ry = ref_re[k], ref_im[k]
             zx, zy = rx + dzx, ry + dzy
             mag2 = zx * zx + zy * zy
+            if not math.isfinite(mag2):
+                return np.float32(k), 1
             if mag2 > 65536.0:
-                if strict_glitch > 0 and k > 15 and (rx * rx + ry * ry) < 4.0:
-                    is_glitch = 1
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln_n) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, inv_ln_n), is_glitch
 
             if strict_glitch > 0 and k > 15:
                 r_mag2 = rx * rx + ry * ry
@@ -537,21 +681,31 @@ def compute_perturbation_sample(ref_re, ref_im, ref_len, max_iter,
             k += 1
 
     # --- Specialized Fallback Loop (Stage 2: Escaped Reference) ---
+    if ref_len >= max_iter or k >= max_iter:
+        return np.float32(-1.0), is_glitch
+
     zx = ref_re[ref_len] + dzx
     zy = ref_im[ref_len] + dzy
     cx = julia_cx if is_julia else ref_cx + dcx
     cy = julia_cy if is_julia else ref_cy + dcy
 
-    if ref_len < max_iter:
-        is_glitch = 1
+    mag2 = zx * zx + zy * zy
+    if not math.isfinite(mag2):
+        return np.float32(ref_len), 1
+    if mag2 > 65536.0:
+        inv_ln = (np.float32(1.0 / math.log(float(gen_n))) if gen_n > 1 else INV_LN2_F32) if fractal_type == 4 else INV_LN2_F32
+        return smooth_escape_iter(ref_len, mag2, inv_ln), is_glitch
+
+    is_glitch = 1
 
     if fractal_type in (0, 2):
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
+            if not math.isfinite(mag2):
+                return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
             zy = 2.0 * zx * zy + cy
             zx = zx2 - zy2 + cx
             k += 1
@@ -561,9 +715,10 @@ def compute_perturbation_sample(ref_re, ref_im, ref_len, max_iter,
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
+            if not math.isfinite(mag2):
+                return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
             zy = 2.0 * math.fabs(zx) * math.fabs(zy) - cy
             zx = zx2 - zy2 + cx
             k += 1
@@ -574,9 +729,10 @@ def compute_perturbation_sample(ref_re, ref_im, ref_len, max_iter,
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
+            if not math.isfinite(mag2):
+                return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln_n) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, inv_ln_n), is_glitch
             zn_r, zn_i = zx, zy
             for _ in range(gen_n - 1):
                 zn_r, zn_i = zn_r * zx - zn_i * zy, zn_r * zy + zn_i * zx
@@ -638,9 +794,10 @@ def compute_perturbation_sample_bla(ref_re, ref_im, ref_len, max_iter,
             rx, ry = ref_re[k], ref_im[k]
             zx, zy = rx + dzx, ry + dzy
             mag2 = zx * zx + zy * zy
+            if not math.isfinite(mag2):
+                return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
 
             if strict_glitch > 0 and k > 15:
                 r_mag2 = rx * rx + ry * ry
@@ -649,16 +806,27 @@ def compute_perturbation_sample_bla(ref_re, ref_im, ref_len, max_iter,
 
             if has_bla and k < ref_len - 1:
                 dz_mag2 = dzx * dzx + dzy * dzy
-                if dz_mag2 < bla_table[0, k, 4]:
+                use_hypot = (dz_mag2 == 0.0 and (dzx != 0.0 or dzy != 0.0))
+                if use_hypot:
+                    dz_mag = math.hypot(dzx, dzy)
+                    r0_sq = bla_table[0, k, 4]
+                    can_step_0 = (r0_sq > 0.0) and (dz_mag < math.sqrt(r0_sq))
+                else:
+                    can_step_0 = (dz_mag2 < bla_table[0, k, 4])
+                if can_step_0:
                     best_d = 0
                     max_d = bla_levels - 1
-                    if dz_mag2 == 0.0 and (dzx != 0.0 or dzy != 0.0):
-                        max_d = 8 if 8 < max_d else max_d
                     for d in range(max_d, 0, -1):
                         step_d = 1 << d
-                        if k + step_d < ref_len and dz_mag2 < bla_table[d, k, 4]:
-                            best_d = d
-                            break
+                        if k + step_d < ref_len:
+                            if use_hypot:
+                                rd_sq = bla_table[d, k, 4]
+                                if rd_sq > 0.0 and dz_mag < math.sqrt(rd_sq):
+                                    best_d = d
+                                    break
+                            elif dz_mag2 < bla_table[d, k, 4]:
+                                best_d = d
+                                break
                     step_d = 1 << best_d
                     a_r = bla_table[best_d, k, 0]
                     a_i = bla_table[best_d, k, 1]
@@ -706,9 +874,10 @@ def compute_perturbation_sample_bla(ref_re, ref_im, ref_len, max_iter,
             rx, ry = ref_re[k], ref_im[k]
             zx, zy = rx + dzx, ry + dzy
             mag2 = zx * zx + zy * zy
+            if not math.isfinite(mag2):
+                return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln_n) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, inv_ln_n), is_glitch
 
             if strict_glitch > 0 and k > 15:
                 r_mag2 = rx * rx + ry * ry
@@ -717,16 +886,27 @@ def compute_perturbation_sample_bla(ref_re, ref_im, ref_len, max_iter,
 
             if has_bla and k < ref_len - 1:
                 dz_mag2 = dzx * dzx + dzy * dzy
-                if dz_mag2 < bla_table[0, k, 4]:
+                use_hypot = (dz_mag2 == 0.0 and (dzx != 0.0 or dzy != 0.0))
+                if use_hypot:
+                    dz_mag = math.hypot(dzx, dzy)
+                    r0_sq = bla_table[0, k, 4]
+                    can_step_0 = (r0_sq > 0.0) and (dz_mag < math.sqrt(r0_sq))
+                else:
+                    can_step_0 = (dz_mag2 < bla_table[0, k, 4])
+                if can_step_0:
                     best_d = 0
                     max_d = bla_levels - 1
-                    if dz_mag2 == 0.0 and (dzx != 0.0 or dzy != 0.0):
-                        max_d = 8 if 8 < max_d else max_d
                     for d in range(max_d, 0, -1):
                         step_d = 1 << d
-                        if k + step_d < ref_len and dz_mag2 < bla_table[d, k, 4]:
-                            best_d = d
-                            break
+                        if k + step_d < ref_len:
+                            if use_hypot:
+                                rd_sq = bla_table[d, k, 4]
+                                if rd_sq > 0.0 and dz_mag < math.sqrt(rd_sq):
+                                    best_d = d
+                                    break
+                            elif dz_mag2 < bla_table[d, k, 4]:
+                                best_d = d
+                                break
                     step_d = 1 << best_d
                     a_r = bla_table[best_d, k, 0]
                     a_i = bla_table[best_d, k, 1]
@@ -756,23 +936,31 @@ def compute_perturbation_sample_bla(ref_re, ref_im, ref_len, max_iter,
             k += 1
 
     # --- Specialized Fallback Loop (Stage 2: Escaped Reference) ---
+    if ref_len >= max_iter or k >= max_iter:
+        return np.float32(-1.0), is_glitch
+
     zx = ref_re[ref_len] + dzx
     zy = ref_im[ref_len] + dzy
     cx = julia_cx if is_julia else ref_cx + dcx
     cy = julia_cy if is_julia else ref_cy + dcy
 
-    if ref_len < max_iter:
-        is_glitch = 1
+    mag2 = zx * zx + zy * zy
+    if not math.isfinite(mag2):
+        return np.float32(ref_len), 1
+    if mag2 > 65536.0:
+        inv_ln = (np.float32(1.0 / math.log(float(gen_n))) if gen_n > 1 else INV_LN2_F32) if fractal_type == 4 else INV_LN2_F32
+        return smooth_escape_iter(ref_len, mag2, inv_ln), is_glitch
+
+    is_glitch = 1
 
     if fractal_type in (0, 2):
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
-            if math.isnan(mag2) or math.isinf(mag2):
+            if not math.isfinite(mag2):
                 return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
             zy = 2.0 * zx * zy + cy
             zx = zx2 - zy2 + cx
             k += 1
@@ -782,11 +970,10 @@ def compute_perturbation_sample_bla(ref_re, ref_im, ref_len, max_iter,
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
-            if math.isnan(mag2) or math.isinf(mag2):
+            if not math.isfinite(mag2):
                 return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
             zy = 2.0 * math.fabs(zx) * math.fabs(zy) - cy
             zx = zx2 - zy2 + cx
             k += 1
@@ -797,11 +984,10 @@ def compute_perturbation_sample_bla(ref_re, ref_im, ref_len, max_iter,
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
-            if math.isnan(mag2) or math.isinf(mag2):
+            if not math.isfinite(mag2):
                 return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln_n) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, inv_ln_n), is_glitch
             zn_r, zn_i = zx, zy
             for _ in range(gen_n - 1):
                 zn_r, zn_i = zn_r * zx - zn_i * zy, zn_r * zy + zn_i * zx
@@ -852,17 +1038,23 @@ def compute_perturbation_sample_floatexp(
 
             z_exp = int(bbsa_br)
             mag = max(abs(dzx), abs(dzy))
-            while mag > 65536.0:
-                dzx *= 1.52587890625e-05
-                dzy *= 1.52587890625e-05
-                z_exp += 16
-                mag = max(abs(dzx), abs(dzy))
-            while mag < 1.52587890625e-05 and mag > 0.0:
-                dzx *= 65536.0
-                dzy *= 65536.0
-                z_exp -= 16
-                mag = max(abs(dzx), abs(dzy))
-            k = bbsa_skip
+            if not math.isfinite(mag):
+                dzx = dcx if is_julia else 0.0
+                dzy = dcy if is_julia else 0.0
+                z_exp = 0
+                k = 0
+            else:
+                while mag > 65536.0 and math.isfinite(mag):
+                    dzx *= 1.52587890625e-05
+                    dzy *= 1.52587890625e-05
+                    z_exp += 16
+                    mag = max(abs(dzx), abs(dzy))
+                while mag < 1.52587890625e-05 and mag > 0.0 and math.isfinite(mag):
+                    dzx *= 65536.0
+                    dzy *= 65536.0
+                    z_exp -= 16
+                    mag = max(abs(dzx), abs(dzy))
+                k = bbsa_skip
         else:
             dzx = dcx if is_julia else 0.0
             dzy = dcy if is_julia else 0.0
@@ -889,9 +1081,10 @@ def compute_perturbation_sample_floatexp(
                 zx = rx + dzx * scale_esc
                 zy = ry + dzy * scale_esc
                 mag2 = zx * zx + zy * zy
+                if not math.isfinite(mag2):
+                    return np.float32(k), 1
                 if mag2 > 65536.0:
-                    log_mag = math.log(mag2)
-                    return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                    return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
 
             if strict_glitch > 0 and k > 15:
                 if check_glitch_cancellation_floatexp(rx, ry, dzx, dzy, eff_exp):
@@ -906,21 +1099,9 @@ def compute_perturbation_sample_floatexp(
                 lx += (dzx * dzx - dzy * dzy) * scale_nl
                 ly += (2.0 * dzx * dzy) * scale_nl
 
-            scale_c = pow2_f64(-z_exp) if (-1020 <= z_exp <= 1020) else 0.0
-            dzx = lx + dc_param_x * scale_c
-            dzy = ly + dc_param_y * scale_c
-
-            mag = max(abs(dzx), abs(dzy))
-            while mag > 65536.0:
-                dzx *= 1.52587890625e-05
-                dzy *= 1.52587890625e-05
-                z_exp += 16
-                mag = max(abs(dzx), abs(dzy))
-            while mag < 1.52587890625e-05 and mag > 0.0:
-                dzx *= 65536.0
-                dzy *= 65536.0
-                z_exp -= 16
-                mag = max(abs(dzx), abs(dzy))
+            dzx, dzy, z_exp, ovf = floatexp_norm_add_dc(lx, ly, z_exp, dc_param_x, dc_param_y)
+            if ovf > 0:
+                return np.float32(k), 1
 
             k += 1
 
@@ -935,23 +1116,18 @@ def compute_perturbation_sample_floatexp(
                 zx = rx + dzx * scale_esc
                 zy = ry + dzy * scale_esc
                 mag2 = zx * zx + zy * zy
+                if not math.isfinite(mag2):
+                    return np.float32(k), 1
                 if mag2 > 65536.0:
-                    log_mag = math.log(mag2)
-                    return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                    return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
 
             if strict_glitch > 0 and k > 15:
                 if check_glitch_cancellation_floatexp(rx, ry, dzx, dzy, eff_exp):
                     is_glitch = 1
 
             eff_exp_delta = z_exp - E_scale
-            scale_delta = pow2_f64(eff_exp_delta) if eff_exp_delta >= -60 else 0.0
-            zx = rx + dzx * scale_delta
-            zy = ry + dzy * scale_delta
-
-            sx_sign = 1.0 if rx >= 0.0 else -1.0
-            sy_sign = 1.0 if ry >= 0.0 else -1.0
-            delta_x = sx_sign * dzx if (rx + dzx * scale_delta) * sx_sign >= 0.0 else -sx_sign * (2.0 * rx * pow2_f64(-eff_exp_delta) + dzx)
-            delta_y = sy_sign * dzy if (ry + dzy * scale_delta) * sy_sign >= 0.0 else -sy_sign * (2.0 * ry * pow2_f64(-eff_exp_delta) + dzy)
+            delta_x = diffabs_floatexp(rx, dzx, eff_exp_delta)
+            delta_y = diffabs_floatexp(ry, dzy, eff_exp_delta)
 
             lx = 2.0 * (rx * dzx - ry * dzy)
             shift_nl = z_exp - E_scale
@@ -963,21 +1139,9 @@ def compute_perturbation_sample_floatexp(
             if shift_nl >= -1020:
                 ly += (2.0 * delta_x * delta_y) * scale_nl
 
-            scale_c = pow2_f64(-z_exp) if (-1020 <= z_exp <= 1020) else 0.0
-            dzx = lx + dc_param_x * scale_c
-            dzy = ly - dc_param_y * scale_c
-
-            mag = max(abs(dzx), abs(dzy))
-            while mag > 65536.0:
-                dzx *= 1.52587890625e-05
-                dzy *= 1.52587890625e-05
-                z_exp += 16
-                mag = max(abs(dzx), abs(dzy))
-            while mag < 1.52587890625e-05 and mag > 0.0:
-                dzx *= 65536.0
-                dzy *= 65536.0
-                z_exp -= 16
-                mag = max(abs(dzx), abs(dzy))
+            dzx, dzy, z_exp, ovf = floatexp_norm_add_dc(lx, ly, z_exp, dc_param_x, -dc_param_y)
+            if ovf > 0:
+                return np.float32(k), 1
 
             k += 1
 
@@ -993,9 +1157,10 @@ def compute_perturbation_sample_floatexp(
                 zx = rx + dzx * scale_esc
                 zy = ry + dzy * scale_esc
                 mag2 = zx * zx + zy * zy
+                if not math.isfinite(mag2):
+                    return np.float32(k), 1
                 if mag2 > 65536.0:
-                    log_mag = math.log(mag2)
-                    return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln_n) if log_mag > 1.0 else np.float32(k)), is_glitch
+                    return smooth_escape_iter(k, mag2, inv_ln_n), is_glitch
 
             if strict_glitch > 0 and k > 15:
                 if check_glitch_cancellation_floatexp(rx, ry, dzx, dzy, eff_exp):
@@ -1015,28 +1180,20 @@ def compute_perturbation_sample_floatexp(
                 q_r, q_i = c_mul(q_r, q_i, rx, ry)
 
             k_dz_r, k_dz_i = c_mul(gen_kr, gen_ki, dzx, dzy)
-            scale_c = pow2_f64(-z_exp) if (-1020 <= z_exp <= 1020) else 0.0
-
-            dzx = p_r + k_dz_r + dc_param_x * scale_c
-            dzy = p_i + k_dz_i + dc_param_y * scale_c
-
-            mag = max(abs(dzx), abs(dzy))
-            while mag > 65536.0:
-                dzx *= 1.52587890625e-05
-                dzy *= 1.52587890625e-05
-                z_exp += 16
-                mag = max(abs(dzx), abs(dzy))
-            while mag < 1.52587890625e-05 and mag > 0.0:
-                dzx *= 65536.0
-                dzy *= 65536.0
-                z_exp -= 16
-                mag = max(abs(dzx), abs(dzy))
+            lx = p_r + k_dz_r
+            ly = p_i + k_dz_i
+            dzx, dzy, z_exp, ovf = floatexp_norm_add_dc(lx, ly, z_exp, dc_param_x, dc_param_y)
+            if ovf > 0:
+                return np.float32(k), 1
 
             k += 1
 
     # --- Stage 2 Fallback if reference orbit escaped before pixel ---
+    if ref_len >= max_iter or k >= max_iter:
+        return np.float32(-1.0), is_glitch
+
     eff_exp = z_exp - E_scale
-    scale_fb = pow2_f64(eff_exp) if eff_exp >= -60 else 0.0
+    scale_fb = pow2_f64(eff_exp) if eff_exp >= -75 else 0.0
     zx = ref_re[ref_len] + dzx * scale_fb
     zy = ref_im[ref_len] + dzy * scale_fb
     scale_c_fb = pow2_f64(-E_scale) if E_scale <= 1020 else 0.0
@@ -1045,21 +1202,22 @@ def compute_perturbation_sample_floatexp(
 
     # Check if pixel bailed out cleanly alongside reference orbit at k = ref_len
     mag2 = zx * zx + zy * zy
+    if not math.isfinite(mag2):
+        return np.float32(ref_len), 1
     if mag2 > 65536.0:
-        log_mag = math.log(mag2)
         inv_ln = (np.float32(1.0 / math.log(float(gen_n))) if gen_n > 1 else INV_LN2_F32) if fractal_type == 4 else INV_LN2_F32
-        return (np.float32(ref_len + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln) if log_mag > 1.0 else np.float32(ref_len)), is_glitch
+        return smooth_escape_iter(ref_len, mag2, inv_ln), is_glitch
 
-    if ref_len < max_iter:
-        is_glitch = 1
+    is_glitch = 1
 
     if fractal_type in (0, 2):
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
+            if not math.isfinite(mag2):
+                return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
             zy = 2.0 * zx * zy + cy
             zx = zx2 - zy2 + cx
             k += 1
@@ -1069,9 +1227,10 @@ def compute_perturbation_sample_floatexp(
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
+            if not math.isfinite(mag2):
+                return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
             zy = 2.0 * math.fabs(zx) * math.fabs(zy) - cy
             zx = zx2 - zy2 + cx
             k += 1
@@ -1082,9 +1241,10 @@ def compute_perturbation_sample_floatexp(
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
+            if not math.isfinite(mag2):
+                return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln_n) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, inv_ln_n), is_glitch
             zn_r, zn_i = zx, zy
             for _ in range(gen_n - 1):
                 zn_r, zn_i = zn_r * zx - zn_i * zy, zn_r * zy + zn_i * zx
@@ -1136,17 +1296,23 @@ def compute_perturbation_sample_floatexp_bla(
 
             z_exp = int(bbsa_br)
             mag = max(abs(dzx), abs(dzy))
-            while mag > 65536.0:
-                dzx *= 1.52587890625e-05
-                dzy *= 1.52587890625e-05
-                z_exp += 16
-                mag = max(abs(dzx), abs(dzy))
-            while mag < 1.52587890625e-05 and mag > 0.0:
-                dzx *= 65536.0
-                dzy *= 65536.0
-                z_exp -= 16
-                mag = max(abs(dzx), abs(dzy))
-            k = bbsa_skip
+            if not math.isfinite(mag):
+                dzx = dcx if is_julia else 0.0
+                dzy = dcy if is_julia else 0.0
+                z_exp = 0
+                k = 0
+            else:
+                while mag > 65536.0 and math.isfinite(mag):
+                    dzx *= 1.52587890625e-05
+                    dzy *= 1.52587890625e-05
+                    z_exp += 16
+                    mag = max(abs(dzx), abs(dzy))
+                while mag < 1.52587890625e-05 and mag > 0.0 and math.isfinite(mag):
+                    dzx *= 65536.0
+                    dzy *= 65536.0
+                    z_exp -= 16
+                    mag = max(abs(dzx), abs(dzy))
+                k = bbsa_skip
         else:
             dzx = dcx if is_julia else 0.0
             dzy = dcy if is_julia else 0.0
@@ -1176,9 +1342,10 @@ def compute_perturbation_sample_floatexp_bla(
                 zx = rx + dzx * scale_esc
                 zy = ry + dzy * scale_esc
                 mag2 = zx * zx + zy * zy
+                if not math.isfinite(mag2):
+                    return np.float32(k), 1
                 if mag2 > 65536.0:
-                    log_mag = math.log(mag2)
-                    return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                    return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
 
             if strict_glitch > 0 and k > 15:
                 if check_glitch_cancellation_floatexp(rx, ry, dzx, dzy, eff_exp):
@@ -1191,7 +1358,7 @@ def compute_perturbation_sample_floatexp_bla(
                     dz_mag2 = (dzx * dzx + dzy * dzy) * (sc_r * sc_r)
                     can_step_0 = (dz_mag2 < bla_table[0, k, 4])
                 else:
-                    dz_mag = math.sqrt(dzx * dzx + dzy * dzy)
+                    dz_mag = math.hypot(dzx, dzy)
                     r0_sq = bla_table[0, k, 4]
                     can_step_0 = (r0_sq > 0.0) and (dz_mag * pow2_f64(max(-1020, shift_r)) < math.sqrt(r0_sq))
 
@@ -1214,25 +1381,11 @@ def compute_perturbation_sample_floatexp_bla(
                     a_i = bla_table[best_d, k, 1]
                     b_r = bla_table[best_d, k, 2]
                     b_i = bla_table[best_d, k, 3]
-                    scale_c = pow2_f64(-z_exp) if (-1020 <= z_exp <= 1020) else 0.0
-                    dc_x_scaled = dc_param_x * scale_c
-                    dc_y_scaled = dc_param_y * scale_c
-                    new_dzx = cuda.fma(a_r, dzx, cuda.fma(-a_i, dzy, cuda.fma(b_r, dc_x_scaled, -b_i * dc_y_scaled)))
-                    dzy = cuda.fma(a_r, dzy, cuda.fma(a_i, dzx, cuda.fma(b_r, dc_y_scaled, b_i * dc_x_scaled)))
-                    dzx = new_dzx
-                    if math.isnan(dzx) or math.isnan(dzy) or math.isinf(dzx) or math.isinf(dzy):
+                    dzx, dzy, z_exp, ovf = floatexp_bla_step(
+                        dzx, dzy, z_exp, a_r, a_i, b_r, b_i, dc_param_x, dc_param_y
+                    )
+                    if ovf > 0:
                         return np.float32(k), 1
-                    mag = max(abs(dzx), abs(dzy))
-                    while mag > 65536.0 and math.isfinite(mag):
-                        dzx *= 1.52587890625e-05
-                        dzy *= 1.52587890625e-05
-                        z_exp += 16
-                        mag = max(abs(dzx), abs(dzy))
-                    while mag < 1.52587890625e-05 and mag > 0.0 and math.isfinite(mag):
-                        dzx *= 65536.0
-                        dzy *= 65536.0
-                        z_exp -= 16
-                        mag = max(abs(dzx), abs(dzy))
                     k += step_d
                     continue
 
@@ -1247,23 +1400,10 @@ def compute_perturbation_sample_floatexp_bla(
                 lx += (dzx * dzx - dzy * dzy) * scale_nl
                 ly += (2.0 * dzx * dzy) * scale_nl
 
-            # 4. Add scaled dc: dc * 2^-z_exp
-            scale_c = pow2_f64(-z_exp) if (-1020 <= z_exp <= 1020) else 0.0
-            dzx = lx + dc_param_x * scale_c
-            dzy = ly + dc_param_y * scale_c
-
-            # 5. Base-2 Exponent Normalization
-            mag = max(abs(dzx), abs(dzy))
-            while mag > 65536.0 and math.isfinite(mag):
-                dzx *= 1.52587890625e-05
-                dzy *= 1.52587890625e-05
-                z_exp += 16
-                mag = max(abs(dzx), abs(dzy))
-            while mag < 1.52587890625e-05 and mag > 0.0 and math.isfinite(mag):
-                dzx *= 65536.0
-                dzy *= 65536.0
-                z_exp -= 16
-                mag = max(abs(dzx), abs(dzy))
+            # 4 & 5. Add scaled dc & Base-2 Exponent Normalization
+            dzx, dzy, z_exp, ovf = floatexp_norm_add_dc(lx, ly, z_exp, dc_param_x, dc_param_y)
+            if ovf > 0:
+                return np.float32(k), 1
 
             k += 1
 
@@ -1278,23 +1418,18 @@ def compute_perturbation_sample_floatexp_bla(
                 zx = rx + dzx * scale_esc
                 zy = ry + dzy * scale_esc
                 mag2 = zx * zx + zy * zy
+                if not math.isfinite(mag2):
+                    return np.float32(k), 1
                 if mag2 > 65536.0:
-                    log_mag = math.log(mag2)
-                    return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                    return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
 
             if strict_glitch > 0 and k > 15:
                 if check_glitch_cancellation_floatexp(rx, ry, dzx, dzy, eff_exp):
                     is_glitch = 1
 
             eff_exp_delta = z_exp - E_scale
-            scale_delta = pow2_f64(eff_exp_delta) if eff_exp_delta >= -60 else 0.0
-            zx = rx + dzx * scale_delta
-            zy = ry + dzy * scale_delta
-
-            sx_sign = 1.0 if rx >= 0.0 else -1.0
-            sy_sign = 1.0 if ry >= 0.0 else -1.0
-            delta_x = sx_sign * dzx if (rx + dzx * scale_delta) * sx_sign >= 0.0 else -sx_sign * (2.0 * rx * pow2_f64(-eff_exp_delta) + dzx)
-            delta_y = sy_sign * dzy if (ry + dzy * scale_delta) * sy_sign >= 0.0 else -sy_sign * (2.0 * ry * pow2_f64(-eff_exp_delta) + dzy)
+            delta_x = diffabs_floatexp(rx, dzx, eff_exp_delta)
+            delta_y = diffabs_floatexp(ry, dzy, eff_exp_delta)
 
             lx = 2.0 * (rx * dzx - ry * dzy)
             shift_nl = z_exp - E_scale
@@ -1306,21 +1441,9 @@ def compute_perturbation_sample_floatexp_bla(
             if shift_nl >= -1020:
                 ly += (2.0 * delta_x * delta_y) * scale_nl
 
-            scale_c = pow2_f64(-z_exp) if (-1020 <= z_exp <= 1020) else 0.0
-            dzx = lx + dc_param_x * scale_c
-            dzy = ly - dc_param_y * scale_c
-
-            mag = max(abs(dzx), abs(dzy))
-            while mag > 65536.0:
-                dzx *= 1.52587890625e-05
-                dzy *= 1.52587890625e-05
-                z_exp += 16
-                mag = max(abs(dzx), abs(dzy))
-            while mag < 1.52587890625e-05 and mag > 0.0:
-                dzx *= 65536.0
-                dzy *= 65536.0
-                z_exp -= 16
-                mag = max(abs(dzx), abs(dzy))
+            dzx, dzy, z_exp, ovf = floatexp_norm_add_dc(lx, ly, z_exp, dc_param_x, -dc_param_y)
+            if ovf > 0:
+                return np.float32(k), 1
 
             k += 1
 
@@ -1336,9 +1459,10 @@ def compute_perturbation_sample_floatexp_bla(
                 zx = rx + dzx * scale_esc
                 zy = ry + dzy * scale_esc
                 mag2 = zx * zx + zy * zy
+                if not math.isfinite(mag2):
+                    return np.float32(k), 1
                 if mag2 > 65536.0:
-                    log_mag = math.log(mag2)
-                    return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln_n) if log_mag > 1.0 else np.float32(k)), is_glitch
+                    return smooth_escape_iter(k, mag2, inv_ln_n), is_glitch
 
             if strict_glitch > 0 and k > 15:
                 if check_glitch_cancellation_floatexp(rx, ry, dzx, dzy, eff_exp):
@@ -1351,7 +1475,7 @@ def compute_perturbation_sample_floatexp_bla(
                     dz_mag2 = (dzx * dzx + dzy * dzy) * (sc_r * sc_r)
                     can_step_0 = (dz_mag2 < bla_table[0, k, 4])
                 else:
-                    dz_mag = math.sqrt(dzx * dzx + dzy * dzy)
+                    dz_mag = math.hypot(dzx, dzy)
                     r0_sq = bla_table[0, k, 4]
                     can_step_0 = (r0_sq > 0.0) and (dz_mag * pow2_f64(max(-1020, shift_r)) < math.sqrt(r0_sq))
 
@@ -1374,25 +1498,11 @@ def compute_perturbation_sample_floatexp_bla(
                     a_i = bla_table[best_d, k, 1]
                     b_r = bla_table[best_d, k, 2]
                     b_i = bla_table[best_d, k, 3]
-                    scale_c = pow2_f64(-z_exp) if (-1020 <= z_exp <= 1020) else 0.0
-                    dc_x_scaled = dc_param_x * scale_c
-                    dc_y_scaled = dc_param_y * scale_c
-                    new_dzx = cuda.fma(a_r, dzx, cuda.fma(-a_i, dzy, cuda.fma(b_r, dc_x_scaled, -b_i * dc_y_scaled)))
-                    dzy = cuda.fma(a_r, dzy, cuda.fma(a_i, dzx, cuda.fma(b_r, dc_y_scaled, b_i * dc_x_scaled)))
-                    dzx = new_dzx
-                    if math.isnan(dzx) or math.isnan(dzy) or math.isinf(dzx) or math.isinf(dzy):
+                    dzx, dzy, z_exp, ovf = floatexp_bla_step(
+                        dzx, dzy, z_exp, a_r, a_i, b_r, b_i, dc_param_x, dc_param_y
+                    )
+                    if ovf > 0:
                         return np.float32(k), 1
-                    mag = max(abs(dzx), abs(dzy))
-                    while mag > 65536.0 and math.isfinite(mag):
-                        dzx *= 1.52587890625e-05
-                        dzy *= 1.52587890625e-05
-                        z_exp += 16
-                        mag = max(abs(dzx), abs(dzy))
-                    while mag < 1.52587890625e-05 and mag > 0.0 and math.isfinite(mag):
-                        dzx *= 65536.0
-                        dzy *= 65536.0
-                        z_exp -= 16
-                        mag = max(abs(dzx), abs(dzy))
                     k += step_d
                     continue
 
@@ -1410,28 +1520,20 @@ def compute_perturbation_sample_floatexp_bla(
                 q_r, q_i = c_mul(q_r, q_i, rx, ry)
 
             k_dz_r, k_dz_i = c_mul(gen_kr, gen_ki, dzx, dzy)
-            scale_c = pow2_f64(-z_exp) if (-1020 <= z_exp <= 1020) else 0.0
-
-            dzx = p_r + k_dz_r + dc_param_x * scale_c
-            dzy = p_i + k_dz_i + dc_param_y * scale_c
-
-            mag = max(abs(dzx), abs(dzy))
-            while mag > 65536.0 and math.isfinite(mag):
-                dzx *= 1.52587890625e-05
-                dzy *= 1.52587890625e-05
-                z_exp += 16
-                mag = max(abs(dzx), abs(dzy))
-            while mag < 1.52587890625e-05 and mag > 0.0 and math.isfinite(mag):
-                dzx *= 65536.0
-                dzy *= 65536.0
-                z_exp -= 16
-                mag = max(abs(dzx), abs(dzy))
+            lx = p_r + k_dz_r
+            ly = p_i + k_dz_i
+            dzx, dzy, z_exp, ovf = floatexp_norm_add_dc(lx, ly, z_exp, dc_param_x, dc_param_y)
+            if ovf > 0:
+                return np.float32(k), 1
 
             k += 1
 
     # --- Stage 2 Fallback if reference orbit escaped before pixel ---
+    if ref_len >= max_iter or k >= max_iter:
+        return np.float32(-1.0), is_glitch
+
     eff_exp = z_exp - E_scale
-    scale_fb = pow2_f64(eff_exp) if eff_exp >= -60 else 0.0
+    scale_fb = pow2_f64(eff_exp) if eff_exp >= -75 else 0.0
     zx = ref_re[ref_len] + dzx * scale_fb
     zy = ref_im[ref_len] + dzy * scale_fb
     scale_c_fb = pow2_f64(-E_scale) if E_scale <= 1020 else 0.0
@@ -1440,23 +1542,22 @@ def compute_perturbation_sample_floatexp_bla(
 
     # Check if pixel bailed out cleanly alongside reference orbit at k = ref_len
     mag2 = zx * zx + zy * zy
+    if not math.isfinite(mag2):
+        return np.float32(ref_len), 1
     if mag2 > 65536.0:
-        log_mag = math.log(mag2)
         inv_ln = (np.float32(1.0 / math.log(float(gen_n))) if gen_n > 1 else INV_LN2_F32) if fractal_type == 4 else INV_LN2_F32
-        return (np.float32(ref_len + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln) if log_mag > 1.0 else np.float32(ref_len)), is_glitch
+        return smooth_escape_iter(ref_len, mag2, inv_ln), is_glitch
 
-    if ref_len < max_iter:
-        is_glitch = 1
+    is_glitch = 1
 
     if fractal_type in (0, 2):
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
-            if math.isnan(mag2) or math.isinf(mag2):
+            if not math.isfinite(mag2):
                 return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
             zy = 2.0 * zx * zy + cy
             zx = zx2 - zy2 + cx
             k += 1
@@ -1466,11 +1567,10 @@ def compute_perturbation_sample_floatexp_bla(
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
-            if math.isnan(mag2) or math.isinf(mag2):
+            if not math.isfinite(mag2):
                 return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, INV_LN2_F32), is_glitch
             zy = 2.0 * math.fabs(zx) * math.fabs(zy) - cy
             zx = zx2 - zy2 + cx
             k += 1
@@ -1481,11 +1581,10 @@ def compute_perturbation_sample_floatexp_bla(
         while k < max_iter:
             zx2, zy2 = zx * zx, zy * zy
             mag2 = zx2 + zy2
-            if math.isnan(mag2) or math.isinf(mag2):
+            if not math.isfinite(mag2):
                 return np.float32(k), 1
             if mag2 > 65536.0:
-                log_mag = math.log(mag2)
-                return (np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * inv_ln_n) if log_mag > 1.0 else np.float32(k)), is_glitch
+                return smooth_escape_iter(k, mag2, inv_ln_n), is_glitch
             zn_r, zn_i = zx, zy
             for _ in range(gen_n - 1):
                 zn_r, zn_i = zn_r * zx - zn_i * zy, zn_r * zy + zn_i * zx
@@ -1733,7 +1832,7 @@ def mandelbrot_unified_dd_kernel(out_rgb, out_iter, edge_mask, lut, target_w, ta
         out_rgb[j, i, 1] = int(g_acc * inv_samples + 0.5)
         out_rgb[j, i, 2] = int(b_acc * inv_samples + 0.5)
 
-@cuda.jit(fastmath=True)
+@cuda.jit
 def mandelbrot_unified_perturbation_kernel(out_rgb, out_glitch, out_iter, edge_mask, lut, target_w, target_h, max_iter,
                                           ref_re, ref_im, ref_len,
                                           ref_px_sub, ref_py_sub, dx_sub, dy_sub,
@@ -1821,10 +1920,9 @@ def mandelbrot_unified_perturbation_kernel(out_rgb, out_glitch, out_iter, edge_m
         out_rgb[j, i, 1] = int(g_acc * inv_samples + 0.5)
         out_rgb[j, i, 2] = int(b_acc * inv_samples + 0.5)
         out_glitch[j, i] = 1 if glitch_count > 0 else 0
-        out_iter[j, i] = s
 
 
-@cuda.jit(fastmath=True)
+@cuda.jit
 def mandelbrot_unified_floatexp_kernel(
     out_rgb, out_glitch, out_iter, edge_mask, lut, target_w, target_h, max_iter,
     ref_re, ref_im, ref_len,
@@ -1914,7 +2012,6 @@ def mandelbrot_unified_floatexp_kernel(
         out_rgb[j, i, 1] = int(g_acc * inv_samples + 0.5)
         out_rgb[j, i, 2] = int(b_acc * inv_samples + 0.5)
         out_glitch[j, i] = 1 if glitch_count > 0 else 0
-        out_iter[j, i] = s
 
 
 
@@ -1930,10 +2027,12 @@ def zero_histogram_cuda_kernel(d_hist, num_bins):
 def scan_blocks_cuda_kernel(d_in, d_block_sums, d_out):
     tid = cuda.threadIdx.x
     bid = cuda.blockIdx.x
+    if tid >= 512:
+        return
     idx = bid * 512 + tid
 
     sdata = cuda.shared.array(512, dtype=float64)
-    sdata[tid] = float64(d_in[idx])
+    sdata[tid] = float64(d_in[idx]) if idx < d_in.shape[0] else 0.0
     cuda.syncthreads()
 
     stride = 1
@@ -1947,16 +2046,19 @@ def scan_blocks_cuda_kernel(d_in, d_block_sums, d_out):
         cuda.syncthreads()
         stride *= 2
 
-    d_out[idx] = sdata[tid]
-    if tid == 511:
+    if idx < d_out.shape[0]:
+        d_out[idx] = sdata[tid]
+    if tid == 511 and bid < d_block_sums.shape[0]:
         d_block_sums[bid] = sdata[511]
 
 
 @cuda.jit
 def scan_single_block_cuda_kernel(d_block_sums, num_blocks):
     tid = cuda.threadIdx.x
+    if tid >= 128:
+        return
     sdata = cuda.shared.array(128, dtype=float64)
-    sdata[tid] = d_block_sums[tid] if tid < num_blocks else 0.0
+    sdata[tid] = d_block_sums[tid] if (tid < num_blocks and tid < d_block_sums.shape[0]) else 0.0
     cuda.syncthreads()
 
     stride = 1
@@ -1970,7 +2072,7 @@ def scan_single_block_cuda_kernel(d_block_sums, num_blocks):
         cuda.syncthreads()
         stride *= 2
 
-    if tid < num_blocks:
+    if tid < num_blocks and tid < d_block_sums.shape[0]:
         d_block_sums[tid] = sdata[tid]
 
 
@@ -2114,7 +2216,7 @@ def ssaa_resolve_hist_dd_kernel(out_rgb, iter_map, edge_mask, cdf_lut, lut, targ
     out_rgb[j, i, 2] = int(b_acc * inv_samples + 0.5)
 
 
-@cuda.jit(fastmath=True)
+@cuda.jit
 def ssaa_resolve_hist_perturbation_kernel(out_rgb, out_glitch, iter_map, edge_mask, cdf_lut, lut, target_w, target_h, max_iter,
                                          ref_re, ref_im, ref_len,
                                          ref_px_sub, ref_py_sub, dx_sub, dy_sub,
@@ -2125,7 +2227,8 @@ def ssaa_resolve_hist_perturbation_kernel(out_rgb, out_glitch, iter_map, edge_ma
                                          bbsa_er, bbsa_ei, bbsa_fr, bbsa_fi,
                                          bbsa_gr, bbsa_gi, bbsa_hr, bbsa_hi,
                                          rebase_pass, in_glitch_mask, gen_n, gen_kr, gen_ki, strict_glitch,
-                                         num_bins, palette_offset=0.0, color_density=1.0, color_contrast=1.0):
+                                         num_bins, palette_offset=0.0, color_density=1.0, color_contrast=1.0,
+                                         bla_table=None):
     s_lut = cuda.shared.array(shape=(2048, 3), dtype=float32)
     stage_lut_to_shared(lut, s_lut)
 
@@ -2145,7 +2248,7 @@ def ssaa_resolve_hist_perturbation_kernel(out_rgb, out_glitch, iter_map, edge_ma
         sub_j = j * factor + sy
         for sx in range(factor):
             sub_i = i * factor + sx
-            s, is_gl = compute_perturbation_sample(
+            s, is_gl = compute_perturbation_sample_bla(
                 ref_re, ref_im, ref_len, max_iter,
                 ref_px_sub, ref_py_sub, sub_i, sub_j, dx_sub, dy_sub,
                 ref_cx, ref_cy, fractal_type, julia_cx, julia_cy,
@@ -2153,7 +2256,8 @@ def ssaa_resolve_hist_perturbation_kernel(out_rgb, out_glitch, iter_map, edge_ma
                 bbsa_cr, bbsa_ci, bbsa_dr, bbsa_di,
                 bbsa_er, bbsa_ei, bbsa_fr, bbsa_fi,
                 bbsa_gr, bbsa_gi, bbsa_hr, bbsa_hi,
-                gen_n, gen_kr, gen_ki, strict_glitch
+                gen_n, gen_kr, gen_ki, strict_glitch,
+                bla_table
             )
             if is_gl > 0:
                 glitch_count += 1
@@ -2169,11 +2273,9 @@ def ssaa_resolve_hist_perturbation_kernel(out_rgb, out_glitch, iter_map, edge_ma
     out_rgb[j, i, 1] = int(g_acc * inv_samples + 0.5)
     out_rgb[j, i, 2] = int(b_acc * inv_samples + 0.5)
     out_glitch[j, i] = 1 if glitch_count > 0 else 0
-    if rebase_pass > 0:
-        iter_map[j, i] = s
 
 
-@cuda.jit(fastmath=True)
+@cuda.jit
 def ssaa_resolve_hist_floatexp_kernel(
     out_rgb, out_glitch, iter_map, edge_mask, cdf_lut, lut, target_w, target_h, max_iter,
     ref_re, ref_im, ref_len,
@@ -2185,7 +2287,8 @@ def ssaa_resolve_hist_floatexp_kernel(
     bbsa_er, bbsa_ei, bbsa_fr, bbsa_fi,
     bbsa_gr, bbsa_gi, bbsa_hr, bbsa_hi,
     rebase_pass, in_glitch_mask, gen_n, gen_kr, gen_ki, strict_glitch,
-    num_bins, palette_offset=0.0, color_density=1.0, color_contrast=1.0
+    num_bins, palette_offset=0.0, color_density=1.0, color_contrast=1.0,
+    bla_table=None
 ):
     s_lut = cuda.shared.array(shape=(2048, 3), dtype=float32)
     stage_lut_to_shared(lut, s_lut)
@@ -2206,7 +2309,7 @@ def ssaa_resolve_hist_floatexp_kernel(
         sub_j = float(j * factor + sy)
         for sx in range(factor):
             sub_i = float(i * factor + sx)
-            s, is_gl = compute_perturbation_sample_floatexp(
+            s, is_gl = compute_perturbation_sample_floatexp_bla(
                 ref_re, ref_im, ref_len, max_iter,
                 ref_px_sub, ref_py_sub, sub_i, sub_j, dx_sub_norm, dy_sub_norm,
                 E_scale, ref_cx, ref_cy, fractal_type, julia_cx, julia_cy,
@@ -2214,7 +2317,8 @@ def ssaa_resolve_hist_floatexp_kernel(
                 bbsa_cr, bbsa_ci, bbsa_dr, bbsa_di,
                 bbsa_er, bbsa_ei, bbsa_fr, bbsa_fi,
                 bbsa_gr, bbsa_gi, bbsa_hr, bbsa_hi,
-                gen_n, gen_kr, gen_ki, strict_glitch
+                gen_n, gen_kr, gen_ki, strict_glitch,
+                bla_table
             )
             if is_gl > 0:
                 glitch_count += 1
@@ -2230,8 +2334,6 @@ def ssaa_resolve_hist_floatexp_kernel(
     out_rgb[j, i, 1] = int(g_acc * inv_samples + 0.5)
     out_rgb[j, i, 2] = int(b_acc * inv_samples + 0.5)
     out_glitch[j, i] = 1 if glitch_count > 0 else 0
-    if rebase_pass > 0:
-        iter_map[j, i] = s
 
 
 
@@ -2244,19 +2346,20 @@ def decimal_to_limbs(d, num_limbs=ML_LIMBS):
     if HAS_GMPY2:
         try:
             import gmpy2
-            m = d if isinstance(d, gmpy2.mpfr) else gmpy2.mpfr(str(d))
-            sign = 1 if m < 0 else 0
-            val = abs(m)
-            int_part = int(val)
-            limbs = np.zeros(num_limbs, dtype=np.uint32)
-            limbs[0] = np.uint32(int_part)
-            frac = val - int_part
-            for i in range(1, num_limbs):
-                frac = gmpy2.mul_2exp(frac, 32)
-                limb_val = int(frac)
-                limbs[i] = np.uint32(limb_val & 0xFFFFFFFF)
-                frac = frac - limb_val
-            return sign, limbs
+            with gmpy2.local_context(precision=num_limbs * 32 + 64):
+                m = d if isinstance(d, gmpy2.mpfr) else gmpy2.mpfr(str(d))
+                sign = 1 if m < 0 else 0
+                val = abs(m)
+                int_part = int(val)
+                limbs = np.zeros(num_limbs, dtype=np.uint32)
+                limbs[0] = np.uint32(int_part)
+                frac = val - int_part
+                for i in range(1, num_limbs):
+                    frac = gmpy2.mul_2exp(frac, 32)
+                    limb_val = int(frac)
+                    limbs[i] = np.uint32(limb_val & 0xFFFFFFFF)
+                    frac = frac - limb_val
+                return sign, limbs
         except Exception:
             pass
 
@@ -2411,6 +2514,13 @@ def compute_ml_sample(cx_sign, cx_limbs, cy_sign, cy_limbs, max_iter, fractal_ty
             zx_sign = 0
             zy_sign = 0
 
+        if zx[0] >= 256 or zy[0] >= 256:
+            zx_f = float(zx[0]) + float(zx[1]) * 2.3283064365386963e-10
+            zy_f = float(zy[0]) + float(zy[1]) * 2.3283064365386963e-10
+            mag2 = zx_f * zx_f + zy_f * zy_f
+            if mag2 > 65536.0:
+                return smooth_escape_iter(k, mag2, INV_LN2_F32)
+
         # zx2 = zx^2
         ml_mul_mag(zx, zx, zx2)
         # zy2 = zy^2
@@ -2419,8 +2529,7 @@ def compute_ml_sample(cx_sign, cx_limbs, cy_sign, cy_limbs, max_iter, fractal_ty
         # Bailout check: |Z|^2 >= 65536.0 (R=256)
         if zx2[0] >= 65536 or zy2[0] >= 65536 or (zx2[0] + zy2[0]) >= 65536:
             mag2 = float(zx2[0]) + float(zy2[0]) + (float(zx2[1]) + float(zy2[1])) * 2.3283064365386963e-10
-            log_mag = math.log(mag2)
-            return np.float32(k + 1.0) - np.float32((math.log(0.5 * log_mag) - LN_BAILOUT_LOG) * INV_LN2_F32) if log_mag > 1.0 else np.float32(k)
+            return smooth_escape_iter(k, mag2, INV_LN2_F32)
 
         # zxy = zx * zy
         zxy_sign = 0 if (zx_sign == zy_sign) else 1
@@ -2447,7 +2556,7 @@ def compute_ml_sample(cx_sign, cx_limbs, cy_sign, cy_limbs, max_iter, fractal_ty
 
 
 # --- GPU Exhaustive Fallback Kernels for Strict Metric Mode ---
-@cuda.jit(fastmath=True)
+@cuda.jit
 def eval_glitched_pixels_cuda_kernel(
     out_rgb, glitch_out, iter_map, lut, coords, num_glitches,
     max_iter, fractal_type, scheme_id, palette_offset,
@@ -2508,7 +2617,7 @@ def eval_glitched_pixels_cuda_kernel(
     glitch_out[r, c] = 0
 
 
-@cuda.jit(fastmath=True)
+@cuda.jit
 def eval_glitched_pixels_hist_cuda_kernel(
     out_rgb, glitch_out, iter_map, lut, cdf_lut, num_bins, coords, num_glitches,
     max_iter, fractal_type, palette_offset,
@@ -2668,7 +2777,8 @@ def compute_bbsa_cuda_kernel(
             best_a7_r = 0.0; best_a7_i = 0.0
             best_a8_r = 0.0; best_a8_i = 0.0
 
-            for k in range(ref_len):
+            max_k = max(0, ref_len - 2)
+            for k in range(max_k):
                 c1_r = 2.0 * ref_re[k]
                 c1_i = 2.0 * ref_im[k]
 
@@ -2749,16 +2859,19 @@ def compute_bbsa_cuda_kernel(
                 n8_r = t_r + q8_r; n8_i = t_i + q8_i
 
                 mag_A = math.sqrt(n1_r * n1_r + n1_i * n1_i)
+                mag_B = math.sqrt(n2_r * n2_r + n2_i * n2_i)
                 mag_H = math.sqrt(n8_r * n8_r + n8_i * n8_i)
-                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_H) or math.isinf(mag_H):
+                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_B) or math.isinf(mag_B) or math.isnan(mag_H) or math.isinf(mag_H):
                     break
 
                 linear_term = mag_A
                 error_term = math.sqrt(q9_r * q9_r + q9_i * q9_i) + mag_H * 0.1
 
-                if linear_term > 0.0:
-                    if (error_term / linear_term) > tol_threshold or linear_term > linear_bound:
+                if linear_term <= 0.0:
+                    if error_term > 0.0 or mag_B > linear_bound:
                         break
+                elif (error_term / linear_term) > tol_threshold or linear_term > linear_bound:
+                    break
 
                 a1_r = n1_r; a1_i = n1_i
                 a2_r = n2_r; a2_i = n2_i
@@ -2803,7 +2916,8 @@ def compute_bbsa_cuda_kernel(
             best_a3_r = 0.0; best_a3_i = 0.0
             best_a4_r = 0.0; best_a4_i = 0.0
 
-            for k in range(ref_len):
+            max_k = max(0, ref_len - 2)
+            for k in range(max_k):
                 c1_r = 2.0 * ref_re[k]
                 c1_i = 2.0 * ref_im[k]
 
@@ -2834,16 +2948,19 @@ def compute_bbsa_cuda_kernel(
                 n4_r = t_r + q4_r; n4_i = t_i + q4_i
 
                 mag_A = math.sqrt(n1_r * n1_r + n1_i * n1_i)
+                mag_B = math.sqrt(n2_r * n2_r + n2_i * n2_i)
                 mag_D = math.sqrt(n4_r * n4_r + n4_i * n4_i)
-                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_D) or math.isinf(mag_D):
+                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_B) or math.isinf(mag_B) or math.isnan(mag_D) or math.isinf(mag_D):
                     break
 
                 linear_term = mag_A
                 error_term = math.sqrt(q5_r * q5_r + q5_i * q5_i) + mag_D * 0.1
 
-                if linear_term > 0.0:
-                    if (error_term / linear_term) > bbsa_tol or linear_term > linear_bound:
+                if linear_term <= 0.0:
+                    if error_term > 0.0 or mag_B > linear_bound:
                         break
+                elif (error_term / linear_term) > bbsa_tol or linear_term > linear_bound:
+                    break
 
                 a1_r = n1_r; a1_i = n1_i
                 a2_r = n2_r; a2_i = n2_i
@@ -2884,7 +3001,8 @@ def compute_bbsa_cuda_kernel(
             best_a7_r = 0.0; best_a7_i = 0.0
             best_a8_r = 0.0; best_a8_i = 0.0
 
-            for k in range(ref_len):
+            max_k = max(0, ref_len - 2)
+            for k in range(max_k):
                 xr = ref_re[k]; xi = ref_im[k]
                 x2_r, x2_i = c_mul(xr, xi, xr, xi)
                 c1_r = 3.0 * x2_r + gen_kr
@@ -2986,16 +3104,19 @@ def compute_bbsa_cuda_kernel(
                 n8_r = t1_r + t2_r + w8_r; n8_i = t1_i + t2_i + w8_i
 
                 mag_A = math.sqrt(n1_r * n1_r + n1_i * n1_i)
+                mag_G = math.sqrt(n7_r * n7_r + n7_i * n7_i)
                 mag_H = math.sqrt(n8_r * n8_r + n8_i * n8_i)
-                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_H) or math.isinf(mag_H):
+                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_G) or math.isinf(mag_G) or math.isnan(mag_H) or math.isinf(mag_H):
                     break
 
                 linear_term = mag_A
-                error_term = mag_H * 0.1
+                error_term = mag_H * 0.1 + mag_G * 0.1
 
-                if linear_term > 0.0:
-                    if (error_term / linear_term) > tol_threshold or linear_term > linear_bound:
+                if linear_term <= 0.0:
+                    if error_term > 0.0:
                         break
+                elif (error_term / linear_term) > tol_threshold or linear_term > linear_bound:
+                    break
 
                 a1_r = n1_r; a1_i = n1_i
                 a2_r = n2_r; a2_i = n2_i
@@ -3038,7 +3159,8 @@ def compute_bbsa_cuda_kernel(
             best_a3_r = 0.0; best_a3_i = 0.0
             best_a4_r = 0.0; best_a4_i = 0.0
 
-            for k in range(ref_len):
+            max_k = max(0, ref_len - 2)
+            for k in range(max_k):
                 xr = ref_re[k]; xi = ref_im[k]
                 x2_r, x2_i = c_mul(xr, xi, xr, xi)
                 c1_r = 3.0 * x2_r + gen_kr
@@ -3078,16 +3200,19 @@ def compute_bbsa_cuda_kernel(
                 n4_r = t1_r + t2_r + w4_r; n4_i = t1_i + t2_i + w4_i
 
                 mag_A = math.sqrt(n1_r * n1_r + n1_i * n1_i)
+                mag_C = math.sqrt(n3_r * n3_r + n3_i * n3_i)
                 mag_D = math.sqrt(n4_r * n4_r + n4_i * n4_i)
-                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_D) or math.isinf(mag_D):
+                if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_C) or math.isinf(mag_C) or math.isnan(mag_D) or math.isinf(mag_D):
                     break
 
                 linear_term = mag_A
-                error_term = mag_D * 0.1
+                error_term = mag_D * 0.1 + mag_C * 0.1
 
-                if linear_term > 0.0:
-                    if (error_term / linear_term) > bbsa_tol or linear_term > linear_bound:
+                if linear_term <= 0.0:
+                    if error_term > 0.0:
                         break
+                elif (error_term / linear_term) > bbsa_tol or linear_term > linear_bound:
+                    break
 
                 a1_r = n1_r; a1_i = n1_i
                 a2_r = n2_r; a2_i = n2_i
@@ -3123,10 +3248,13 @@ def compute_bbsa_cuda_kernel(
         for m in range(9):
             a_r[m] = 0.0; a_i[m] = 0.0
             best_a_r[m] = 0.0; best_a_i[m] = 0.0
+            for j in range(9):
+                p_r[j, m] = 0.0; p_i[j, m] = 0.0
 
         a_r[1] = 0.0 if fractal_type == 4 else r
 
-        for k in range(ref_len):
+        max_k = max(0, ref_len - 2)
+        for k in range(max_k):
             xr = ref_re[k]; xi = ref_im[k]
 
             p_xr = 1.0; p_xi = 0.0
@@ -3153,7 +3281,7 @@ def compute_bbsa_cuda_kernel(
             for j in range(2, order + 1):
                 for m in range(j, order + 1):
                     s_r = 0.0; s_i = 0.0
-                    for i in range(1, m):
+                    for i in range(j - 1, m):
                         tr, ti = c_mul(p_r[j - 1, i], p_i[j - 1, i], a_r[m - i], a_i[m - i])
                         s_r += tr; s_i += ti
                     p_r[j, m] = s_r * scale_nl
@@ -3170,16 +3298,19 @@ def compute_bbsa_cuda_kernel(
                 a_next_i[m] = term_i
 
             mag_A = math.sqrt(a_next_r[1] * a_next_r[1] + a_next_i[1] * a_next_i[1])
+            mag_prev = math.sqrt(a_next_r[order - 1] * a_next_r[order - 1] + a_next_i[order - 1] * a_next_i[order - 1])
             mag_last = math.sqrt(a_next_r[order] * a_next_r[order] + a_next_i[order] * a_next_i[order])
-            if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_last) or math.isinf(mag_last):
+            if math.isnan(mag_A) or math.isinf(mag_A) or math.isnan(mag_prev) or math.isinf(mag_prev) or math.isnan(mag_last) or math.isinf(mag_last):
                 break
 
             linear_term = mag_A
-            error_term = mag_last * 0.1
+            error_term = mag_last * 0.1 + mag_prev * 0.1
 
-            if linear_term > 0.0:
-                if (error_term / linear_term) > tol_threshold or linear_term > linear_bound:
+            if linear_term <= 0.0:
+                if error_term > 0.0:
                     break
+            elif (error_term / linear_term) > tol_threshold or linear_term > linear_bound:
+                break
 
             for m in range(1, order + 1):
                 a_r[m] = a_next_r[m]

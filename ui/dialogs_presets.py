@@ -159,12 +159,12 @@ class BookmarkPresetsDialog(QDialog):
         query = self.search_edit.text().strip().lower() if hasattr(self, 'search_edit') else ""
 
         for orig_idx, bm in enumerate(self.viewer.bookmarks):
-            f_type_idx = bm.get("fractal_type", 0)
+            f_type_idx = self._parse_fractal_type(bm.get("fractal_type", 0))
             tag_label = f_tags[f_type_idx] if 0 <= f_type_idx < len(f_tags) else 'M'
             tag = f"[{'PRESET' if bm.get('is_builtin', False) else 'CUSTOM'}:{tag_label}]"
             name = bm.get("name", "")
             desc = bm.get("description", "")
-            fname = FRACTAL_NAMES[f_type_idx] if f_type_idx < len(FRACTAL_NAMES) else ""
+            fname = FRACTAL_NAMES[f_type_idx] if 0 <= f_type_idx < len(FRACTAL_NAMES) else ""
 
             if query:
                 searchable = f"{tag_label} {name} {desc} {fname}".lower()
@@ -172,7 +172,7 @@ class BookmarkPresetsDialog(QDialog):
                     continue
 
             self.filtered_indices.append(orig_idx)
-            kf_count = len(bm.get("keyframes", []))
+            kf_count = len(bm.get("keyframes") or [])
             self.list_widget.addItem(QListWidgetItem(f"{tag} {name}{f' | {kf_count} Waypoints' if kf_count > 0 else ''}"))
 
         if self.filtered_indices:
@@ -182,6 +182,23 @@ class BookmarkPresetsDialog(QDialog):
             self.on_selection_changed(-1)
         self.list_widget.blockSignals(False)
         self.on_selection_changed(self.list_widget.currentRow())
+
+    @staticmethod
+    def _parse_fractal_type(val):
+        if isinstance(val, bool):
+            return 0
+        try:
+            idx = int(val)
+            if 0 <= idx < len(FRACTAL_NAMES):
+                return idx
+        except (ValueError, TypeError):
+            pass
+        if isinstance(val, str):
+            val_l = val.strip().lower()
+            for i, fname in enumerate(FRACTAL_NAMES):
+                if fname.lower() == val_l:
+                    return i
+        return 0
 
     def on_selection_changed(self, row):
         real_idx = self.get_real_index(row)
@@ -197,7 +214,7 @@ class BookmarkPresetsDialog(QDialog):
         self.delete_btn.setEnabled(True)
         self.rename_btn.setEnabled(True)
 
-        f_type_idx = bm.get("fractal_type", 0)
+        f_type_idx = self._parse_fractal_type(bm.get("fractal_type", 0))
         extra_info = ""
         if f_type_idx in (2, 3):
             extra_info = f" | Julia: ({bm.get('julia_cx', '0.0')}, {bm.get('julia_cy', '0.0')})"
@@ -223,10 +240,10 @@ class BookmarkPresetsDialog(QDialog):
             cont = 1.0
 
         self.details_box.setPlainText(
-            f"Name: {bm.get('name', 'Unnamed')} [{FRACTAL_NAMES[f_type_idx] if f_type_idx < len(FRACTAL_NAMES) else 'Fractal'}]{extra_info}\n"
+            f"Name: {bm.get('name', 'Unnamed')} [{FRACTAL_NAMES[f_type_idx] if 0 <= f_type_idx < len(FRACTAL_NAMES) else 'Fractal'}]{extra_info}\n"
             f"Center: ({bm.get('center_x', '0.0')}, {bm.get('center_y', '0.0')}) | Plot Width: {bm.get('plot_width', '4.0')}\n"
             f"Colormap: {bm.get('cmap_name', 'inferno')} | Scheme: {bm.get('color_scheme_id', 0)} | Density: {dens:.2f} | Contrast: {cont:.2f} | Max Iter: {bm.get('max_iter', 1000)}\n"
-            f"Precision: {bm.get('precision_mode', '1e-300 (Perturbation)')} | BBSA: {bm.get('bbsa_accuracy', '4th-order')} | Glitch Mode: {bm.get('glitch_mode', 'Off (Single-Ref)')} | Dynamic Iter: {bm.get('dynamic_iter_mode', 'Off')} | SSAA: {bm.get('ssaa_factor', 1)}x | AA Edge Tol: {bm.get('edge_threshold', 0.35)} | Waypoints: {len(bm.get('keyframes', []))}"
+            f"Precision: {bm.get('precision_mode', '1e-300 (Perturbation)')} | BBSA: {bm.get('bbsa_accuracy', '4th-order')} | Glitch Mode: {bm.get('glitch_mode', 'Off (Single-Ref)')} | Dynamic Iter: {bm.get('dynamic_iter_mode', 'Off')} | SSAA: {bm.get('ssaa_factor', 1)}x | AA Edge Tol: {bm.get('edge_threshold', 0.35)} | Waypoints: {len(bm.get('keyframes') or [])}"
         )
 
     def on_load_selected(self):
@@ -242,8 +259,10 @@ class BookmarkPresetsDialog(QDialog):
         try:
             with open(user_path, "w", encoding="utf-8") as f:
                 json.dump({"version": "1.0", "bookmarks": user_bms}, f, indent=4)
-        except Exception:
-            pass
+            return True
+        except Exception as e:
+            QMessageBox.warning(self, "Save Warning", f"Failed to persist bookmarks to '{user_path}':\n{e}")
+            return False
 
     def on_add_current_view(self):
         name, ok = QInputDialog.getText(self, "New Bookmark", "Enter a title for this bookmark:")
@@ -289,8 +308,8 @@ class BookmarkPresetsDialog(QDialog):
             if os.path.exists(user_path):
                 try:
                     os.remove(user_path)
-                except Exception:
-                    pass
+                except Exception as e:
+                    QMessageBox.warning(self, "Reset Warning", f"Could not remove '{user_path}':\n{e}")
             self.viewer.bookmarks = [dict(p, is_builtin=True) for p in load_builtin_presets()]
             self.refresh_list(0)
 
@@ -327,11 +346,18 @@ class BookmarkPresetsDialog(QDialog):
                     imported = data
                 else:
                     imported = []
+                if not isinstance(imported, list):
+                    raise ValueError("Invalid bookmarks JSON format: expected a list of bookmark entries.")
+                valid_imported = [
+                    dict(bm, is_builtin=False)
+                    for bm in imported
+                    if isinstance(bm, dict) and "center_x" in bm and "plot_width" in bm
+                ]
+                if not valid_imported:
+                    QMessageBox.warning(self, "Import Aborted", "No valid bookmark entries (with 'center_x' and 'plot_width') were found in the selected file.")
+                    return
                 self.viewer.bookmarks.clear()
-                for bm in imported:
-                    if isinstance(bm, dict) and "center_x" in bm:
-                        bm["is_builtin"] = False
-                        self.viewer.bookmarks.append(bm)
+                self.viewer.bookmarks.extend(valid_imported)
                 self.save_user_bookmarks()
                 self.viewer.last_export_dir = os.path.dirname(path)
                 self.refresh_list(0)

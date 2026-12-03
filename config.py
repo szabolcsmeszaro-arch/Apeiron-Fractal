@@ -1,3 +1,4 @@
+import numbers
 import os
 import sys
 import json
@@ -9,9 +10,13 @@ import psutil
 
 import decimal
 
-# Set high decimal precision context globally and for DefaultContext (inherited by all new threads)
+# Set high decimal precision and full exponent range globally and for DefaultContext (inherited by all new threads)
 decimal.DefaultContext.prec = 500
+decimal.DefaultContext.Emax = decimal.MAX_EMAX
+decimal.DefaultContext.Emin = decimal.MIN_EMIN
 getcontext().prec = 500
+getcontext().Emax = decimal.MAX_EMAX
+getcontext().Emin = decimal.MIN_EMIN
 
 # --- System Constants ---
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -189,7 +194,8 @@ DYNAMIC_ITER_MODES = [
 ]
 
 VIDEO_ENCODER_OPTIONS = [
-    "NVIDIA NVENC (Hardware H.264 / HEVC / AV1)",
+    "NVIDIA NVENC (Hardware H.264 / HEVC)",
+    "NVIDIA NVENC AV1 (Hardware RTX 40+)",
     "Software (CPU libx264 / libx265)",
     "AV1 (CPU libaom-av1)",
     "VP9 WebM (CPU libvpx-vp9)"
@@ -293,7 +299,7 @@ class RenderParameters:
     cancel_token: object = None
     d_iter_buf: object = None
     h_iter_buf: object = None
-    stream_slot: int = 0
+    stream_slot: object = None
     num_strips: int = 1
     strip_callback: object = None
     allow_candidate_probes: bool = True
@@ -350,7 +356,7 @@ def get_real_world_scale(plot_width):
             # Instant O(1) evaluation for deep zoom depths (avoiding 10,000+ limb division)
             adj = w_dec.adjusted()
             mantissa = float(w_dec.scaleb(-adj))
-            val_m = (1.20 / 8.79847933896e26) / max(1e-15, mantissa)
+            val_m = (12.0 / 8.79847933896) / max(1e-15, mantissa)
             val_exp = -27 - adj
             while val_m < 1.0 and val_m > 0:
                 val_m *= 10.0
@@ -358,7 +364,10 @@ def get_real_world_scale(plot_width):
             while val_m >= 10.0:
                 val_m /= 10.0
                 val_exp += 1
-            return f"{val_m:.2e} U" if abs(val_exp) < 100 else f"{val_m:.2f}e+{val_exp} U"
+            if round(val_m, 2) >= 10.0:
+                val_m /= 10.0
+                val_exp += 1
+            return f"{val_m:.2f}e+{val_exp:02d} U"
 
         ensure_decimal_precision(w_dec, extra_digits=50)
         meters = Decimal("1.20") / w_dec
@@ -409,11 +418,11 @@ def parse_real_world_scale(scale_str):
     Parses a scale string (e.g. '30 cm', '300 cm', '3 m', '500 km', '1.5 AU', '2.3 ly', '5.2 MW', '1.0 U', '1e500 U')
     back into complex plot width assuming the full overview (w = 4.0) is 30 cm (0.30 m):
         w = (4.0 * 0.30) / meters = 1.20 / meters
-    Handles arbitrary-precision Decimal scales.
+    Handles arbitrary-precision Decimal scales and raises ValueError on invalid input.
     """
     scale_str = str(scale_str).strip()
     if not scale_str:
-        return Decimal("4.0")
+        raise ValueError("Scale input cannot be empty.")
 
     units_table = {
         'u': Decimal("8.79847933896e26"),
@@ -429,21 +438,31 @@ def parse_real_world_scale(scale_str):
     for unit, factor in sorted(units_table.items(), key=lambda x: -len(x[0])):
         if cleaned.endswith(unit):
             num_part = cleaned[:-len(unit)].strip()
+            if not num_part:
+                raise ValueError(f"Missing numeric value before unit '{unit}'.")
             try:
                 num_dec = Decimal(num_part)
+            except Exception as exc:
+                raise ValueError(f"Invalid numeric value in scale: '{scale_str}'") from exc
+            if not num_dec.is_finite() or num_dec <= Decimal("0"):
+                raise ValueError("Scale value must be a finite positive number.")
+            with decimal.localcontext() as ctx:
+                ctx.prec = max(60, ctx.prec)
+                ctx.Emax = decimal.MAX_EMAX
+                ctx.Emin = decimal.MIN_EMIN
                 meters = num_dec * factor
-                if meters > Decimal("0"):
-                    ensure_decimal_precision(Decimal("1.0") / meters, extra_digits=50)
-                    w_dec = Decimal("1.20") / meters
-                    return w_dec
-            except Exception:
-                pass
+                w_dec = Decimal("1.20") / meters
+            if not w_dec.is_finite() or w_dec <= Decimal("0"):
+                raise ValueError("Computed plot width is out of range.")
+            return w_dec
 
     try:
         w_val = Decimal(scale_str)
-        return w_val if w_val > Decimal("0") else Decimal("4.0")
-    except Exception:
-        return Decimal("4.0")
+    except Exception as exc:
+        raise ValueError(f"Unrecognized scale format: '{scale_str}'") from exc
+    if not w_val.is_finite() or w_val <= Decimal("0"):
+        raise ValueError("Width/scale must be a finite positive value.")
+    return w_val
 
 
 def catmull_rom_spline(p0, p1, p2, p3, t):
@@ -491,7 +510,9 @@ def check_ram_sufficiency(*args, **kwargs):
     # Case 1: UI Prompt convention: (parent, required_bytes, task_name)
     is_ui_prompt = False
     if len(args) >= 2:
-        if hasattr(args[0], 'winId') or (args[0] is None and isinstance(args[1], (int, float))) or not isinstance(args[0], (int, float)):
+        first_is_num = isinstance(args[0], (int, float, numbers.Integral, numbers.Real, np.integer, np.floating))
+        second_is_num = isinstance(args[1], (int, float, numbers.Integral, numbers.Real, np.integer, np.floating))
+        if hasattr(args[0], 'winId') or (args[0] is None and second_is_num) or (not first_is_num):
             is_ui_prompt = True
 
     if is_ui_prompt:
