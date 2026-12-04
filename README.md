@@ -12,7 +12,7 @@
   <img src="images/fractal_image_1280x720_2xSSAA_-6.500000e-01_0.000000e+00_4.000000e+00.png" alt="Apeiron Mandelbrot Overview" width="100%" />
 </p>
 
-**Apeiron** is an advanced, real-time fractal visualization and rendering application designed for ultra-deep-zoom exploration down to $10^{-646,000,000}$. Powered by NVIDIA CUDA and multi-core CPU Numba JIT kernels, Apeiron provides continuous real-time navigation, chained bilinear approximation (BLA), Taylor series acceleration (BBSA), dynamic exponent scaling (FloatExp), automated glitch detection and reference rebasing, real-time palette phase shifting, multi-waypoint spline fly-throughs, multi-format ultra-high-resolution image/video export, scale-space arc-length camera pathing, and HDR10/HLG support.
+**Apeiron** is an advanced, real-time fractal visualization and rendering application designed for ultra-deep-zoom exploration down to $10^{-646,000,000}$. Powered by NVIDIA CUDA and multi-core CPU Numba JIT kernels, Apeiron provides continuous real-time navigation, chained bilinear approximation (BLA), Taylor series acceleration (BBSA), dynamic exponent scaling (FloatExp), automated glitch detection and reference rebasing, real-time palette phase shifting, multi-waypoint camera fly-throughs, multi-format ultra-high-resolution image/video export, scale-space arc-length camera pathing, and HDR10/HLG support.
 
 ---
 
@@ -20,15 +20,15 @@
 
 ### 1. Multi-Precision Computational Engine
 * **FP64 (Standard 64-bit IEEE Floats)**: Real-time overview exploration ($w \ge 10^{-12}$) at $> 100$ frames per second.
-* **Double-Double (DD / 106-bit Floating Point)**: Native Dekker-split arithmetic providing ~31 decimal digits of precision ($10^{-24} \le w < 10^{-12}$) without arbitrary-precision overhead.
+* **Double-Double (DD / 106-bit Floating Point)**: Native Dekker-split arithmetic providing ~31 decimal digits of precision down to $w = 10^{-24}$ when `1e-24 (DD)` mode is selected, avoiding arbitrary-precision overhead.
 * **Arbitrary-Precision Perturbation Theory**: High-precision reference orbit calculations with GMPY2 / Decimal coupled with high-speed perturbation iterations ($10^{-300} \le w < 10^{-12}$).
 * **FloatExp Dynamic Exponent Scaling**: Subnormal-free scaled exponent perturbation ($\Delta z \cdot 2^{E_{\text{scale}}}$) unlocking deep zooms potentially down to $w = 10^{-646,000,000}$ without hardware underflow.
 
 ### 2. Algorithmic Acceleration & Glitch Correction
-* **BBSA (Bivariate Bilinear Series Approximation)**: Dedicated 4th-order and 8th-order Horner-evaluated Taylor polynomial series expansions to skip initial iterations from step 0 within strict error bounds (available for benchmarking and legacy comparison).
-* **Chained BLA (Bilinear Approximation)**: Precomputes a hierarchical dyadic leap table along the reference orbit ($L = 2^d$, $d \in [0, 15]$) enabling multi-thousand-step geometric leaps throughout the trajectory within monotonic valid perturbation radii, achieving up to $50\times - 300\times$ speedups over standard perturbation. Fully implemented for Mandelbrot, Burning Ship, Julia sets, and General Mandelbrot ($Z^n + kZ + c$) across both CUDA GPU and multi-core CPU backends.
+* **BBSA (Bivariate Bilinear Series Approximation)**: Dedicated 4th-order and 8th-order Horner-evaluated Taylor polynomial series expansions to skip initial iterations from step 0 within strict error bounds for analytic formulas (Mandelbrot, Julia Set Mandelbrot, General Mandelbrot) in standard perturbation ($w \ge 10^{-300}$).
+* **Chained BLA (Bilinear Approximation)**: Precomputes a hierarchical dyadic leap table along the reference orbit ($L = 2^d$, $d \in [0, 15]$) enabling multi-thousand-step geometric leaps throughout the trajectory within monotonic valid perturbation radii, achieving up to $50\times - 300\times$ speedups over standard perturbation. Implemented for analytic formulas—Mandelbrot, Julia Set (Mandelbrot), and General Mandelbrot ($z^n + kz + c$)—across both CUDA GPU and multi-core CPU backends (Burning Ship formulas use standard / FloatExp perturbation directly). Below $w = 10^{-300}$ (FloatExp), BBSA automatically restricts to `Off` and `Chained BLA`.
 * **Auto Rebasing**: Multi-pass automatic reference orbit rebasing powered by the Pauldelbrot metric and strict glitch metric, with complete feature and precision parity across standard perturbation ($10^{-12} \to 10^{-300}$) and ultra-deep FloatExp ($10^{-300} \to 10^{-646,000,000}$) on both CUDA GPU and multi-core CPU backends.
-* **Strict Metric Fallback**: Multi-threaded high-precision scalar fallback guaranteeing 100% glitch-free deep zooms with full support for General Mandelbrot ($Z^n + kZ + c$), active colormaps, and 16-bit HDR dynamics.
+* **Strict Metric Fallback**: Multi-pass rebasing combined with tiered fallback evaluation: GPU-accelerated FP64 ($w \ge 10^{-12}$), Double-Double ($10^{-24} \le w < 10^{-12}$), and 34-limb fixed-point multi-limb arithmetic ($10^{-310} \le w < 10^{-24}$ for Mandelbrot, Burning Ship, and Julia sets), with multi-threaded CPU arbitrary-precision (`GMPY2` / `Decimal`) fallback for General Mandelbrot below $10^{-24}$ and for all formulas below $10^{-310}$, supporting all active colormaps and 16-bit HDR dynamics.
 
 ### 3. Dual Compute Backends & Unified Architecture
 * **NVIDIA CUDA GPU Backend**: Asynchronous CUDA streams, pinned host memory double-buffering, and zero-allocation scratch buffer pools for maximum frame throughput, accelerating FP64, Double-Double, Perturbation, FloatExp, Chained BLA, and adaptive SSAA.
@@ -42,27 +42,27 @@
 5. **General Mandelbrot / Multibrot** ($z \leftarrow z^n + (k_r + i k_i)z + c$) 
 
 ### 5. Color Schemes, Real-Time Phase Shifts & Aesthetics
-* **12 Continuous Color Transfer Functions**: Sqrt Fold, Logarithmic, Sigmoidal Tanh, Exponential Flare, High-Frequency Ripples, Golden Ratio Dual Sine, Cosine Smooth, Harmonic Cascade, Quintic S-Curve, Chirp Sweep, Soft Damping, and Histogram Equalized. All schemes use smooth periodic folding for seamless $C^0$ continuity without wrap jumps.
-* **Adaptive SSAA (up to 8x SSAA)**: 3-pass edge-detection supersampling supporting 1x, 2x, 4x, 6x, and 8x SSAA.
-* **16-bit Deep Color / HDR**: Full HDR10 (PQ curve) and 16-bit wide-gamut image/video output.
-* **Instant Iteration-Cache Recoloring Engine (~0.08ms GPU / ~1ms CPU)**: Switching color schemes, shifting palette phases, or adjusting density and contrast immediately re-shades the viewport from cached screen-space iteration buffers (`d_iter_buf` / `h_iter_buf`) without recalculating reference orbits, BLA leap tables, or escape iterations.
+* **12 Continuous Color Transfer Functions**: Sqrt Fold, Logarithmic, Sigmoidal Tanh, Exponential Flare, High-Frequency Ripples, Golden Ratio Dual Sine, Cosine Smooth, Harmonic Cascade, Quintic S-Curve, Chirp Sweep, Soft Damping, and Histogram Equalized. Transfer functions use smooth periodic folding, trigonometric waves, damped exponential curves, or real-time 65,536-bin screen-space CDF equalization (`Histogram Equalized`, which executes glitch rebasing/fallback before building the CDF).
+* **Adaptive SSAA (up to 8x SSAA)**: Edge-detection supersampling supporting 1x, 2x, 4x, 6x, and 8x SSAA with on-the-fly sub-pixel accumulation.
+* **16-bit Deep Color / HDR**: Full HDR10 (PQ / SMPTE ST 2084) and HLG (ARIB STD-B67) 10-bit video output, plus 16-bit PNGs backed by a streaming pure-Python `zlib` PNG encoder that bypasses Qt's ~2 GiB `QImage` limit for gigapixel 8-bit and 16-bit exports.
+* **Instant Iteration-Cache Recoloring Engine (~0.08ms GPU / ~1ms CPU)**: Switching color schemes, shifting palette phases, or adjusting density and contrast re-shades the viewport from cached screen-space iteration buffers (`d_iter_buf` / `h_iter_buf`) without recalculating reference orbits, BLA leap tables, or escape iterations at `1x` SSAA and during 60 FPS live palette playback (without overwriting coordinate inputs or re-running adaptive iteration probes). When `SSAA > 1x`, static scheme/colormap/density/contrast edits re-render with full SSAA, and stopping live playback (<kbd>Space</kbd>) automatically restores crisp SSAA.
 * **Over 1,500+ Curated Colormaps**: Full integration with Matplotlib and Palettable suites across 10 specialized categories (**★ Popular / Recommended**, **CartoColors**, **cmocean**, **ColorBrewer2**, **Cubehelix**, **Light & Bartlein**, **matplotlib**, **MyCarta**, **Scientific**, **Tableau**) with instant real-time search.
 * **Real-Time Palette Phase Shifts**: Rotate and animate palette phase contours on the fly in real time via sidebar controls or instant hotkeys (`[` and `]`), with 60 FPS live animation playback (<kbd>Space</kbd>).
 * **Unified 2-Parameter Tuning (Density & Contrast / Curve)**: Dynamically modulate cycle density (frequency $\in [0.001, 10.0]$) and non-linear contrast/curvature response ($\in [0.001, 10.0]$) across all transfer functions in real time with automatic default reset on scheme switch.
 * **Dynamic Color Cycling in Videos**: Set rotation speed (`rev/sec`) to continuously animate color cycle transitions throughout exported animations.
 
 ### 6. Export Studio
-* **Ultra-High Resolution Image Export (Save PNG)**: Renders up to 16K+ PNGs with SSAA memory safety diagnostics, 16-bit HDR deep color, exact Decimal-precision filename tags, and optional **32-strip rendering** for bounded VRAM usage and two-phase intra-image progress.
-* **Image Zoom (Multi-Waypoint Sequence Export)**: Exports sequenced image frames along deep-zoom trajectories or smoothly interpolates arbitrary multi-point waypoint paths with Catmull-Rom splines. Features session state persistence (`fractal_seq_session.json` and **Load Session...**), resume/skip already-rendered frames, automatic 60 FPS frame count calculation, and optional **32-strip rendering** with per-frame progress.
+* **Ultra-High Resolution Image Export (Save PNG)**: Renders up to 16K+ PNGs with SSAA memory safety diagnostics, 16-bit deep color, a streaming gigapixel PNG writer (bypassing Qt's ~2 GiB `QImage` limit), exact Decimal-precision filename tags, and optional **32-strip rendering** for bounded VRAM usage and single-pass per-strip progress.
+* **Image Zoom (Multi-Waypoint Sequence Export)**: Exports sequenced image frames along deep-zoom trajectories or across multi-waypoint camera paths using piecewise logarithmic scale-space interpolation with focal-point tracking. Features session state persistence (`<prefix>_session.json`, default `fractal_seq_session.json`, and **Load Session...** restoring waypoints, resolution, SSAA, HDR/HUD flags, and full render parameters), resume/skip with PNG integrity validation (signature, resolution, bit depth, and `IEND` chunk), automatic 60 FPS frame count calculation, and optional **32-strip rendering** with per-frame progress.
 * **Video Zoom (Cinematic MP4 / WebM Export)**: Multi-keyframe camera fly-through paths parameterized by cumulative scale-space arc-length and logarithmic focal tracking for uniform, constant perceived optical velocity across arbitrarily many waypoints.
-* **Image Mosaic (Tile Grid Export)**: Multi-tile partitioned rendering with automatic seamless stitching, memory safety diagnostics, per-tile telemetry HUD overlays, and optional **32-strip rendering** per tile.
+* **Image Mosaic (Tile Grid Export)**: Multi-tile partitioned rendering with zero-overlap global pixel stepping, uniform effective iteration budgets across tiles, automatic seamless stitching (supporting gigapixel streaming PNG output and graceful OOM handling that preserves individual tiles), memory safety diagnostics, per-tile telemetry HUD overlays, and optional **32-strip rendering** per tile.
 * **k-Morph Image Sequence Export**: Exports high-resolution PNG image sequences continuously morphing General Mandelbrot $k = k_r + i k_i$ parameters across user-defined ranges with optional **32-strip rendering**.
-* **Parameter Morphing Video**: Smooth animations morphing General Mandelbrot power $n$ and complex constant $k = k_r + i k_i$ across time.
-* **Iteration Reveal Timelapse**: Sweeps `Max Iter` (e.g. $10 \to 1,000,000$) on fixed coordinates across logarithmic or polynomial curves to visualize fractal structures progressively crystallizing into existence.
-* **Striped Rendering & Two-Phase Intra-Image Progress (32 Strips)**: Available across all image export dialogs (Save PNG, Image Zoom, Image Mosaic, k-Morph Image). Partitions each image or tile into 32 discrete horizontal strips, reusing GPU device buffers to keep VRAM strictly bounded even on 16K renders or deep FloatExp zooms with large BLA tables, while displaying a granular two-phase progress bar (`Fractal: X / 32 strips` and `Antialiasing: X / 32 strips`).
+* **Parameter Morphing Video (k-Morph Video)**: Smooth animations morphing General Mandelbrot complex constant $k = k_r + i k_i$ across time for a chosen fixed polynomial power $n$ (`2`–`60`).
+* **Iteration Reveal Timelapse**: Sweeps `Max Iter` across `1` to `1,000,000` (supporting both ascending and descending ranges, with `End` defaulting to the canvas's active `Max Iter` and `Dynamic Iter` forced `Off`) on fixed coordinates across logarithmic or polynomial curves to visualize fractal structures progressively emerging.
+* **Striped Rendering & Per-Strip Progress (32 Strips)**: Available across all image export dialogs (Save PNG, Image Zoom, Image Mosaic, k-Morph Image). Partitions each image or tile into 32 horizontal strips in a single pass per strip with the active SSAA factor, reusing GPU device buffers to keep VRAM strictly bounded even on 16K renders or deep FloatExp zooms with large BLA tables, while displaying live progress (`Fractal: X / 32 strips` at 1x or `SSAA Nx: X / 32 strips` at 2x–8x) and locking the toggle during rendering.
 * **Live Calculation Preview HUD (256x144)**: Optional live thumbnail HUD embedded directly inside export dialogs showing calculated frames in real time with dynamic mid-render toggling.
-* **Constant Rate Factor (CRF) Quality Mode**: Switch between Target Bitrate (kbps) and visually lossless CRF encoding (CRF 14–18) across NVENC, libx264, libx265, libaom-av1, and libvpx-vp9 encoders.
-* **Top-Left Telemetry HUD Badge**: Compact, semi-transparent glassmorphic badge rendering `Center: (X, Y) | Width: W | Scale: S` directly onto image frames, tiles, and videos with symmetrical vertical/horizontal padding. Blended strictly over the local badge ROI to preserve full 16-bit HDR dynamic range without downsampling untouched pixels.
+* **Constant Rate Factor (CRF) Quality Mode**: Switch between Target Bitrate (kbps) and visually lossless CRF encoding (CRF 14–18) across `NVIDIA NVENC (Hardware H.264 / HEVC)`, `NVIDIA NVENC AV1 (Hardware RTX 40+)`, `Software (CPU libx264 / libx265)`, `AV1 (CPU libaom-av1)`, and `VP9 WebM (CPU libvpx-vp9)` encoders.
+* **Top-Left Telemetry HUD Badge**: Compact, semi-transparent glassmorphic badge rendering `Center: (X, Y) | Width: W | Scale: S | Iter: N` directly onto image frames, tiles, and videos with symmetrical vertical/horizontal padding. Blended strictly over the local badge ROI to preserve full 16-bit HDR dynamic range without downsampling untouched pixels.
 * **Live Julia HUD Inspector**: Real-time live Julia set preview HUD tracking mouse hover coordinates over the complex plane with double-click instant jump.
 
 ---
@@ -100,9 +100,9 @@ cd Apeiron
 ```bash
 pip install -r requirements.txt
 ```
-*Or install packages individually:*
+*Or install packages individually (note `numpy<=2.3` compatibility per `requirements.txt`):*
 ```bash
-pip install numpy numba PyQt5 matplotlib palettable psutil imageio-ffmpeg pillow gmpy2
+pip install "numpy>=1.22.0,<=2.3" numba PyQt5 matplotlib palettable psutil imageio-ffmpeg pillow gmpy2
 ```
 
 > [!NOTE]
@@ -131,9 +131,9 @@ python main.py
 | **Mouse Wheel Down** | **Zoom Out** | Smooth geometric demagnification scaled by the active **Wheel Zoom** factor (default $1.25\times$) centered precisely on your cursor position. |
 | **Right-Click** | **Custom Factor Zoom In** | Rapid magnification centered directly on the cursor coordinate scaled by the active **Zoom Factor** (default $5\times$). |
 | **Left Double-Click** | **Julia Jump / Waypoint** | When Julia HUD is visible, jumps viewport into the selected Julia set; otherwise records a flight waypoint / keyframe at the cursor coordinate. |
-| **`Space`** | **Toggle Live Palette Animation** | Starts or pauses continuous 60 FPS real-time palette phase cycling (safe when typing in input boxes). |
-| **`R`** | **Reset Viewport** | Resets viewport center coordinates, width, and iteration budget back to defaults. |
-| **`H`** | **Toggle Waypoints Overlay** | Toggles visibility of camera waypoint beacon pins, framing boxes, and spline flight trajectories. |
+| **`Space`** | **Toggle Live Palette Animation** | Starts or pauses continuous 60 FPS real-time palette phase cycling (ignored when focused in text fields, spinboxes, combo boxes, or the colormap list, or when modifier keys are held). |
+| **`R`** | **Reset Viewport** | Performs a full factory reset of fractal type, coordinates, width, max iter, colormap, color scheme, precision, BBSA, glitch mode, dynamic iter, SSAA, color tuning, and waypoints (ignored in text/list/combo controls or with modifier keys). |
+| **`H`** | **Toggle Waypoints Overlay** | Toggles visibility of camera waypoint beacon pins, framing boxes, and focal-tracked flight trajectories (ignored in text/list/combo controls or with modifier keys). |
 | **`[`** | **Palette Phase Step -** | Shifts the palette phase contour backward by `-0.02` in real time. |
 | **`]`** | **Palette Phase Step +** | Shifts the palette phase contour forward by `+0.02` in real time. |
 | **`Enter`** | **Apply Coordinate / Scale Inputs** | In Center X, Center Y, Width, or Scale input fields, applies values immediately (equivalent to clicking **Set**). |
@@ -150,20 +150,20 @@ python main.py
 ### Row 1: Main Toolbar & Export Studio
 
 * **Presets**:
-  * Opens the preset manager to browse, load, rename, delete, import/export, and jump between curated deep-zoom coordinates. Includes an instant search filter allowing fast live filtering across bookmark titles, descriptions, and fractal types.
-* **Export Studio Buttons (with Reactive Amber Busy Feedback)**:
-  * **Save PNG**: Renders ultra-high-resolution images (up to 16K+) with 16-bit HDR deep color, memory safety diagnostics, and top-left telemetry HUD overlay. Features an optional **Striped Rendering (32 Strips)** mode with a two-phase intra-image progress bar (`Fractal: X/32 strips` and `Antialiasing: X/32 strips`) to keep GPU VRAM consumption strictly bounded on massive resolutions.
-  * **Image Zoom**: Renders sequential image frames along deep-zoom trajectories or smoothly pans and zooms across arbitrarily many waypoints recorded via double-click on the canvas. Supports session save/reload (`fractal_seq_session.json`), skipping existing rendered frames, automatic 60 FPS duration calculation, optional **32-strip rendering** with intra-frame progress, and live 256x144 calculation preview HUD.
-  * **Image Mosaic**: Renders partitioned tile grids with automatic seamless stitching, memory safety diagnostics, per-tile telemetry HUD overlays, optional **32-strip rendering** per tile with intra-tile progress, and live 256x144 calculation preview HUD.
-  * **Video Zoom**: Unified video generator supporting both direct zoom-in animations and multi-waypoint Catmull-Rom spline camera paths with scale-space arc-length speed and live 256x144 calculation preview HUD.
+  * Opens the preset manager to browse, load, rename, delete, import/export, and jump between curated deep-zoom coordinates. Custom bookmarks are automatically loaded on startup and auto-persisted to `user_bookmarks.json`, while **Reset Defaults** restores built-in presets from `presets.json`. Includes an instant search filter allowing fast live filtering across bookmark titles, descriptions, and fractal types.
+* **Export Studio Buttons** *(export dialogs display amber busy feedback on their active render/save button while running)*:
+  * **Save PNG**: Renders ultra-high-resolution images (up to 16K+) with 16-bit deep color, gigapixel streaming PNG support, memory safety diagnostics, and top-left telemetry HUD overlay. Features an optional **Striped Rendering (32 Strips)** mode with a single-pass per-strip progress bar (`Fractal: X / 32 strips` or `SSAA Nx: X / 32 strips`) to keep GPU VRAM consumption strictly bounded on massive resolutions.
+  * **Image Zoom**: Renders sequential image frames along deep-zoom trajectories or across arbitrarily many waypoints recorded via double-click on the canvas using piecewise focal-tracked logarithmic interpolation. Supports session save/reload (`<prefix>_session.json`, default `fractal_seq_session.json`), PNG integrity validation when resuming existing frames, automatic 60 FPS duration calculation, optional **32-strip rendering** with intra-frame progress, and live 256x144 calculation preview HUD.
+  * **Image Mosaic**: Renders partitioned tile grids with zero-overlap global pixel stepping, uniform effective iteration budgets, automatic seamless stitching (with streaming gigapixel PNG support and graceful OOM tile preservation), memory safety diagnostics, per-tile telemetry HUD overlays, optional **32-strip rendering** per tile with intra-tile progress, and live 256x144 calculation preview HUD.
+  * **Video Zoom**: Unified video generator supporting both direct zoom-in animations and multi-waypoint piecewise focal-tracked camera paths with cumulative scale-space arc-length speed and live 256x144 calculation preview HUD.
   * **k-Morph Image**: Exports high-resolution PNG image sequences interpolating General Mandelbrot complex parameters $k = k_r + i k_i$ across user-specified ranges with optional **32-strip rendering** and live calculation preview HUD.
-  * **k-Morph Video**: Exports smooth animations morphing polynomial power $n$ and complex constant $k = k_r + i k_i$ across time with live preview HUD.
-  * **Iter Reveal**: Sweeps iteration depth across time on fixed coordinates to capture the progressive revelation of fractal filaments.
+  * **k-Morph Video**: Exports smooth animations morphing General Mandelbrot complex constant $k = k_r + i k_i$ across time at a chosen fixed polynomial power $n$ (`2`–`60`) with live preview HUD.
+  * **Iter Reveal**: Sweeps iteration depth (`1` to `1,000,000`, ascending or descending, defaulting `End` to active `Max Iter` with `Dynamic Iter` forced `Off`) across time on fixed coordinates to capture progressive emergence or retraction of fractal filaments.
 * **Julia HUD**:
   * Toggles the live floating **Julia Set Preview HUD**. When enabled, hovering your mouse anywhere over the Mandelbrot or Burning Ship canvas computes and displays a real-time preview of the Julia set corresponding to that exact complex coordinate ($c$). Double-clicking any point instantly jumps the viewport to that Julia set.
 * **Waypoints Overlay (`Waypoints: ON` / `Waypoints: OFF`)**:
-  * Toggles the interactive camera flight path overlay displaying numbered beacon pins (`①`, `②`, `③`...) and glowing antialiased Catmull-Rom spline trajectory curves.
-  * **Smart Auto-Activation**: Automatically activates whenever **Image Zoom** or **Video Zoom** studio dialogs are opened, turning off when closed. Can also be toggled manually at any time via toolbar or <kbd>H</kbd>.
+  * Toggles the interactive camera flight path overlay displaying numbered beacon pins (`1`, `2`, `3`...), target framing boxes, and glowing antialiased piecewise focal-tracked trajectory curves.
+  * **Smart Auto-Activation**: Automatically activates whenever **Image Zoom** or **Video Zoom** studio dialogs are opened, remaining active until all waypoint dialogs are closed. Can also be toggled manually at any time via toolbar or <kbd>H</kbd>.
 
 ---
 
@@ -198,19 +198,19 @@ python main.py
 ### Row 3: Mathematical Precision, Perturbation & Scalability
 
 * **Min Width (Precision Mode)**:
-  * **1e-12 (FP64)**: Standard IEEE 64-bit hardware floats. Ultra-fast overview exploration down to $10^{-12}$.
-  * **1e-24 (DD)**: 106-bit Double-Double Dekker arithmetic providing ~31 decimal digits ($10^{-24} \le w < 10^{-12}$) without arbitrary-precision performance penalties.
-  * **1e-300 (Perturbation)**: Arbitrary-precision reference orbit calculation with Taylor series perturbation down to $10^{-300}$. Navigation is strictly clamped to $10^{-300}$. Operates on a tiered hierarchy using hardware FP64 above $10^{-12}$ and standard fast perturbation between $10^{-12}$ and $10^{-300}$.
-  * **1e-10000+ (Floatexp)**: Unlocks extreme deep zoom exploration down to $w = 10^{-646,000,000}$. Operates on a tiered hierarchy using hardware FP64 above $10^{-12}$, standard fast perturbation between $10^{-12}$ and $10^{-300}$, and dynamically scaled FloatExp perturbation below $10^{-300}$. 
+  * **1e-12 (FP64)**: Standard IEEE 64-bit hardware floats. Ultra-fast overview exploration clamped at $10^{-12}$.
+  * **1e-24 (DD)**: 106-bit Double-Double Dekker arithmetic providing ~31 decimal digits down to $10^{-24}$ (width clamped at $10^{-24}$) without arbitrary-precision overhead.
+  * **1e-300 (Perturbation)**: Arbitrary-precision reference orbit calculation with Taylor series / BLA perturbation down to $10^{-300}$. Navigation is strictly clamped to $10^{-300}$. Operates on a tiered hierarchy using hardware FP64 above $10^{-12}$ and standard perturbation between $10^{-12}$ and $10^{-300}$.
+  * **1e-10000+ (Floatexp)**: Unlocks extreme deep zoom exploration down to $w = 10^{-646,000,000}$. Operates on a tiered hierarchy using hardware FP64 for $w \ge 10^{-12}$, standard perturbation for $10^{-300} \le w < 10^{-12}$, and dynamically scaled FloatExp perturbation below $10^{-300}$.
 * **BBSA (Bivariate Bilinear Series Approximation)**:
   * **Off**: Standard step-by-step perturbation recurrence iteration.
-  * **4th-order**: Evaluates a dedicated 4th-order Horner Taylor series expansion, skipping hundreds of iterations per pixel within strict error tolerances ($\epsilon \le 10^{-4}$).
-  * **8th-order**: Evaluates an 8th-order Horner Taylor series expansion, skipping thousands of iterations in a single evaluation step.
-  * **Chained BLA**: State-of-the-art hierarchical dyadic bilinear approximation leap table ($L = 2^d$), skipping multi-thousand-step blocks throughout the trajectory at up to $50\times - 300\times$ speedups across Mandelbrot, Burning Ship, Julia sets, and General Mandelbrot on both CUDA GPU and multi-core CPU.
+  * **4th-order**: Evaluates a 4th-order Horner Taylor series expansion for analytic formulas (Mandelbrot, Julia Set Mandelbrot, General Mandelbrot), skipping initial iterations per pixel within strict error tolerances ($\epsilon \le 10^{-4}$).
+  * **8th-order**: Evaluates an 8th-order Horner Taylor series expansion for analytic formulas, skipping deeper initial iteration blocks in a single evaluation step.
+  * **Chained BLA**: Hierarchical dyadic bilinear approximation leap table ($L = 2^d$), skipping multi-thousand-step blocks throughout the trajectory at up to $50\times - 300\times$ speedups across analytic formulas (Mandelbrot, Julia Set Mandelbrot, General Mandelbrot) on both CUDA GPU and multi-core CPU. Below $w = 10^{-300}$ (FloatExp), BBSA options automatically restrict to `Off` and `Chained BLA`.
 * **Glitch Corr (Glitch Detection & Healing)**:
   * **Off (Single-Ref)**: Standard perturbation using a single central reference orbit.
   * **Pauldelbrot**: Automatically detects glitching pixels using the Pauldelbrot metric and performs multi-pass reference orbit rebasing to heal artifacts on both Perturbation and FloatExp backends across CUDA GPU and multi-core CPU.
-  * **Strict Metric**: Multi-pass rebasing combined with an exhaustive multi-threaded high-precision scalar fallback for any residual glitch pixels, guaranteeing 100% artifact-free renders across all fractal formulas (including General Mandelbrot) and color schemes.
+  * **Strict Metric**: Multi-pass rebasing combined with tiered residual fallback—GPU FP64 ($w \ge 10^{-12}$), GPU Double-Double ($10^{-24} \le w < 10^{-12}$), GPU 34-limb fixed-point multi-limb arithmetic ($10^{-310} \le w < 10^{-24}$ for Mandelbrot, Burning Ship, and Julia sets), and multi-threaded CPU arbitrary-precision (`GMPY2` / `Decimal`) fallback for General Mandelbrot below $10^{-24}$ and all formulas below $10^{-310}$.
 * **Dynamic Iter (Adaptive Iteration Scaling)**:
   * **Off**: Strict adherence to the manual `Max Iter` value.
   * **On (Sqrt Scaling)**: Dynamically scales iterations continuously based on logarithmic zoom depth with a square root growth factor ($1 + 0.85\sqrt{\log_{10}(4/w)}$).
@@ -230,7 +230,7 @@ python main.py
 * **Width ($w$)**:
   * Horizontal span of the viewport in the complex plane ($4.0$ down to $10^{-646,000,000}$).
 * **Scale (Physical & Astronomical Scale Input)**:
-  * Interactive text box displaying and parsing real-world physical scale units directly. You can type any metric or astronomical scale (e.g. `10 AU`, `4.2 ly`, `500 km`, `50 m`, `30 cm`) and press Enter or click **Set** to automatically set the corresponding complex plane width. Supported units:
+  * Interactive text box displaying and parsing real-world physical scale units directly with arbitrary-precision scientific notation (e.g. `1.36e+24 U` for widths below $10^{-50}$, formatted in $O(1)$ time). You can type any metric or astronomical scale (e.g. `10 AU`, `4.2 ly`, `500 km`, `50 m`, `30 cm`, `1.36e+24 U`) and press Enter or click **Set** (validated strictly; invalid values show a warning) to automatically set the corresponding complex plane width. Supported units:
     * **Astronomical**: Universe (`U`), Milky Way (`MW`), Light-Years (`ly`), Astronomical Units (`AU`)
     * **Metric**: Kilometers (`km`), Meters (`m`), Centimeters (`cm`).
 * **Navigation Control Buttons (`Set`, `Reset`, `Zoom In`, `Zoom Out`)**:
@@ -247,7 +247,7 @@ python main.py
 
 ### Sidebar: Real-Time Color Studio & Colormap Library
 
-* Located on the right-hand panel:
+* Located on the left-hand panel:
 
 * **Color Scheme (12 Continuous Transfer Functions)**:
   * Maps continuous normalized escape iteration values into smooth cyclic palette lookups:
@@ -276,7 +276,7 @@ python main.py
     8. **MyCarta**: Linear luminance geological palettes.
     9. **Scientific**: Perceptually uniform scientific colormaps.
     10. **Tableau**: Elegant categorical and gradient palettes.
-* **Instant Iteration-Cache Recoloring**: Adjusting palette phase, switching color schemes, or modulating density and contrast updates within sub-millisecond speeds (~0.08ms GPU / ~1ms CPU) using cached iteration data without re-evaluating fractal mathematics.
+* **Instant Iteration-Cache Recoloring**: At `1x` SSAA and during live palette playback, adjusting palette phase, switching color schemes, or modulating density and contrast updates within sub-millisecond speeds (~0.08ms GPU / ~1ms CPU) using cached iteration data without re-evaluating fractal mathematics (and without overwriting coordinate inputs or running adaptive probes). Static edits at `SSAA > 1x` or stopping live playback re-render at the configured SSAA quality.
 * **Phase Shift Spinner**:
   * Live control adjusting palette phase offset in real time with instant hardware LUT transformation. Hotkeys: <kbd>[</kbd> and <kbd>]</kbd>.
 * **Density Spinbox (`0.001` to `10.000`, default `1.000`)**:
@@ -291,26 +291,26 @@ python main.py
 All export modules share a unified, high-performance rendering and encoding pipeline:
 
 * **Scale-Space Arc-Length Pathing**: Multi-keyframe animations and image sequences are parameterized by normalized cumulative scale-space arc-length, guaranteeing uniform perceptual speed regardless of extreme scale differences ($w = 4.0 \to 10^{-646,000,000}$).
-* **Image Sequence Session Save & Resume**: The Image Sequence dialog automatically saves full render metadata and waypoint sequences to `fractal_seq_session.json` in the target folder. Use **Load Session...** to restore an earlier session, and keep **Resume / Skip already rendered frames** enabled to continue interrupted sequence renders instantly.
+* **Image Sequence Session Save & Resume**: The Image Sequence dialog automatically saves full render metadata and waypoint sequences to `<prefix>_session.json` (default `fractal_seq_session.json`) in the target folder. Use **Load Session...** to restore waypoints, resolution, SSAA, HDR/HUD flags, and full render parameters, and keep **Resume / Skip already rendered frames** enabled to validate existing PNGs (signature, resolution, bit depth, `IEND` integrity) and continue interrupted renders cleanly.
 * **Auto Frame Count Calculator**: In Image Sequence export, click **Auto (60 FPS Video Length)** to automatically compute the exact frame count matching the smooth logarithmic optical speed of a 60 fps video fly-through.
 * **Live Calculation Preview HUD (256x144)**: Check `[ ] Show Live Calculation Preview (256x144 HUD)` in any export dialog to view thumbnails of calculated frames streaming in real time. Can be toggled dynamically at any time (including mid-render) with zero overhead when unchecked.
 * **Dynamic Palette Cycling**: Set `Palette Cycling (rev/sec)` to create hypnotic continuous color rotation animations throughout video exports.
 * **Rate Control Modes**:
   * **Constant Rate Factor (CRF)**: Quality-based variable bitrate encoding. Set CRF from `0` (lossless) to `51` (default: `16` for visually lossless output) without manual bitrate calculations.
-  * **Target Bitrate (kbps)**: Fixed/average bitrate mode with presets from `5,000` to `100,000` kbps (or custom inputs).
+  * **Target Bitrate (kbps)**: Fixed/average positive integer bitrate mode with presets from `5,000` to `100,000` kbps (or custom inputs).
 * **Hardware & Software Encoders**:
-  * **NVIDIA NVENC**: Hardware-accelerated H.264, HEVC (H.265), and AV1 with `-preset p4 -tune hq -rc vbr -qp <CRF>`.
-  * **CPU Software**: High-efficiency `libx264`, `libx265`, `libaom-av1`, and `libvpx-vp9` (WebM).
-* **Top-Left Telemetry HUD Overlay**: Embeds a semi-transparent glassmorphic HUD badge at the top-left corner displaying center coordinates, complex plane width, and real-world scale metric (`Center: (X, Y) | Width: W | Scale: S`). 
+  * **NVIDIA NVENC**: `NVIDIA NVENC (Hardware H.264 / HEVC)` (`h264_nvenc` / `hevc_nvenc`) and `NVIDIA NVENC AV1 (Hardware RTX 40+)` (`av1_nvenc`), configured with `-preset p4 -tune hq -rc:v vbr -cq:v <CRF> -b:v 0` in CRF mode.
+  * **CPU Software**: High-efficiency `libx264`, `libx265`, `libaom-av1`, and `libvpx-vp9` (WebM with `-deadline good` in CRF mode or `-deadline realtime` in bitrate mode). Even dimensions are enforced for 4:2:0 video encoding.
+* **Top-Left Telemetry HUD Overlay**: Embeds a semi-transparent glassmorphic HUD badge at the top-left corner displaying center coordinates, complex plane width, real-world scale metric, and iteration budget (`Center: (X, Y) | Width: W | Scale: S | Iter: N`).
 * **Underflow-Proof Decimal Scientific Formatting**: Viewport width telemetry labels, export dialog readouts, and generated file names maintain full scientific precision (e.g. `_1.000000e-500.png`) even at deep zooms beyond IEEE 754 limits ($< 10^{-308}$).
-* **Pre-Flight Memory Safety Diagnostics**: Accurate quadratic sample scaling ($S^2$) estimates scratch RAM requirements for up to 8x SSAA supersampling, warning the user before high-resolution multi-pass exports begin.
+* **Pre-Flight Memory Safety Diagnostics**: Estimates active frame, ring-queue, HDR/stitch conversion, and safety headroom RAM requirements across PNG, Image Sequence, Mosaic, k-Morph Image, and Video exports, warning the user before low-memory exports begin.
 * **HDR10 & HLG 10-Bit Color**:
   * Native 10-bit wide-gamut BT.2020 color pipeline with SMPTE ST 2084 (PQ) and ARIB STD-B67 (HLG) mastering metadata.
 * **Striped Rendering (32 Strips) & GPU Memory Safety**:
-  * Eliminates full-frame intermediate buffer allocations by dividing each image or tile into 32 horizontal strips.
-  * Allocates only a single reusable slice buffer on the GPU (`d_strip_buf`, `d_iter_strip`), recycling it across all 32 strips. This slashes GPU memory requirements down to a fraction of normal usage, enabling 8K and 16K exports even on GPUs with modest VRAM or during deep FloatExp perturbation with large BLA tables.
-  * Includes a dedicated two-phase progress bar displaying real-time intra-image progress: Phase 1 tracks base escape-time calculation (`Fractal: X / 32 strips`), followed by Phase 2 for adaptive supersampling (`Antialiasing: X / 32 strips`).
-* **VRAM Lifecycle Management & Scratch Pool Teardown**: Closing or cancelling any export dialog (image or video) immediately terminates background worker threads and triggers a full purge of the GPU scratch buffer pool (`clear_scratch_buffer_pool()`) and reference orbit cache. Furthermore, switching presets or fractal types in the main window automatically purges scratch pools, guaranteeing zero VRAM accumulation across deep-zoom sessions.
+  * Eliminates full-frame intermediate GPU buffer allocations by dividing each image or tile into 32 horizontal strips rendered in a single pass per strip with the active SSAA factor.
+  * Allocates only a single reusable slice buffer on the GPU (`d_strip_buf`, `d_iter_strip`), recycling it across all 32 strips. This keeps GPU VRAM consumption strictly bounded, enabling 8K and 16K exports even during deep FloatExp perturbation with large BLA tables.
+  * Includes a live progress bar tracking strip completion (`Fractal: X / 32 strips` at 1x or `SSAA Nx: X / 32 strips` at 2x–8x) and locks the toggle while rendering.
+* **VRAM Lifecycle Management & Scratch Pool Teardown**: Closing or cancelling any export dialog cancels active worker threads cleanly (retaining lingering QThreads safely until termination) and purges the GPU scratch buffer pool (`clear_scratch_buffer_pool()`) only once no export workers remain active. Switching fractal types, jumping to Julia sets, or closing the main window also clears caches safely (`clear_reference_orbit_cache()`, `clear_scratch_buffer_pool()`, and `clear_gpu_cmap_cache()` on exit).
 
 ---
 
@@ -319,12 +319,12 @@ All export modules share a unified, high-performance rendering and encoding pipe
 The bottom status bar provides continuous, real-time diagnostic telemetry:
 
 ```
-[Mandelbrot] | Device: GPU | Engine: FP64 | Center: (-0.743644, 0.131826) | Width: 4.000e+00 | Scale: 1.92e+22 km | Iter: 500 | Render: 1.25 ms (800.00 FPS)
+[Mandelbrot] | Device: GPU | Engine: FP64 | Center: (-0.650000, 0.000000) | Width: 4.000e+00 | Scale: 30.00 cm | Iter: 500 | Render: 1.25 ms (800.00 FPS)
 ```
 
 | Metric Field | Description |
 |---|---|
-| **Fractal / Preset Title** | Displays the active fractal name or loaded bookmark title (e.g. `[Mandelbrot]`). |
+| **Fractal Title** | Displays the active fractal formula name (e.g. `[Mandelbrot]`). When a preset or bookmark is loaded, its title appears in the main window title bar (`Apeiron - <Preset Name>`). |
 | **Compute Device Tag** | Indicates the active backend: `Device: GPU` or `Device: CPU (16T)` with thread count. |
 | **Active Engine Tag** | Displays the real-time math engine executing the current frame: `Engine: FP64`, `Engine: Double-Double`, `Engine: Perturbation`, or `Engine: FloatExp`. |
 | **Center Coordinates** | Formatted $(c_x, c_y)$ coordinates of the current viewport center. |
@@ -341,11 +341,11 @@ The bottom status bar provides continuous, real-time diagnostic telemetry:
 apeiron/
 ├── apeiron.py            # Primary desktop application entrypoint
 ├── main.py               # Alternative entrypoint launcher
-├── color_engine.py       # Colormap harvesting, LUT generation, and color transforms
+├── color_engine.py       # Colormap harvesting, LUT generation, streaming gigapixel PNG writer, and transforms
 ├── config.py             # Global precision parameters, color schemes, and system constants
 ├── presets.json          # Curated bookmark coordinates and presets
 ├── user_bookmarks.json   # (Optional) User-saved custom coordinates and bookmarks
-├── fractal_seq_session.json # (Optional) Saved image sequence export session metadata
+├── <prefix>_session.json # (Optional) Saved image sequence session metadata (e.g. fractal_seq_session.json)
 ├── requirements.txt      # Python package runtime dependencies
 ├── run_apeiron.bat       # 1-click Windows desktop launcher
 ├── LICENSE               # MIT License
@@ -356,12 +356,12 @@ apeiron/
 │   ├── engine.py         # Primary dispatcher, dynamic iteration probing, and scratch buffer pools
 │   └── high_precision.py # Reference orbits (GMPY2/Decimal), FloatExp, BLA leap tables, Taylor expansion, and DD
 ├── ui/
-│   ├── canvas.py         # Interactive Qt canvas, drag-panning, and HUD Julia preview
+│   ├── canvas.py         # Interactive Qt canvas, drag-panning, cached recoloring, focal-tracked waypoints, and Julia HUD
 │   ├── dialogs_export.py # Export dialogs (PNG, sequences, mosaic grids, video studio, k-morph, iter reveal)
 │   ├── dialogs_presets.py# Bookmarks and preset browser with in-place renaming & persistence
 │   └── main_window.py    # Main GUI control panel, toolbar layout, and status bar
 └── workers/
-    ├── base.py           # Background worker thread abstraction and FFmpeg pipe streaming engine
+    ├── base.py           # Background worker thread lifecycle tracking and FFmpeg pipe streaming engine
     ├── image_workers.py  # Asynchronous workers for image, sequence, mosaic, and k-morph image exports
     └── video_workers.py  # Unified path interpolation, morphing, and iteration reveal video workers
 ```
